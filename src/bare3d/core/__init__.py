@@ -4,7 +4,13 @@ from .crop_calculator import CropMethod, CropParams, VideoInfo, calculate_crop_p
 from .depth_pipeline import DepthPipelineConfig, DepthPipelineWorker
 from .depth_worker import DepthMapWorker, scan_local_models
 from .ffmpeg_service import FFmpegService, VideoCropWorker, VideoMergeWorker
-from .hardware import HardwareCheckWorker, HardwareReport, collect_gpu_diagnostics
+from .hardware import (
+    GpuDiagnosticsWorker,
+    HardwareCheckWorker,
+    HardwareReport,
+    OptimalHardwareProfile,
+    collect_gpu_diagnostics,
+)
 from .parallax_worker import ParallaxConfig, ParallaxWorker
 from .stereo_worker import StereoViewWorker
 
@@ -21,8 +27,10 @@ __all__ = [
     "FFmpegService",
     "VideoCropWorker",
     "VideoMergeWorker",
+    "GpuDiagnosticsWorker",
     "HardwareCheckWorker",
     "HardwareReport",
+    "OptimalHardwareProfile",
     "collect_gpu_diagnostics",
     "ParallaxConfig",
     "ParallaxWorker",

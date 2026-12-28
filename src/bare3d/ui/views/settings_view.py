@@ -1,4 +1,4 @@
-"""系统设置与硬件加速配置页。"""
+"""系统设置与硬件加速配置页（支持一键检测并应用主机最优配置与异步 GPU 诊断）。"""
 
 from __future__ import annotations
 
@@ -30,15 +30,23 @@ from qfluentwidgets import (
 )
 
 from bare3d.config import ConfigManager
-from bare3d.core import HardwareCheckWorker, HardwareReport, collect_gpu_diagnostics
+from bare3d.core import GpuDiagnosticsWorker, HardwareCheckWorker, HardwareReport
 from bare3d.ui.widgets import GpuInfoDialog
+
+PARALLAX_HW_LABELS = {
+    "cpu": "CPU (libx264 · 兼容性最佳)",
+    "nvidia": "NVIDIA GPU (h264_nvenc)",
+    "amd": "AMD GPU (h264_amf)",
+    "qsv": "Intel Quick Sync (h264_qsv)",
+}
 
 
 class SettingsView(ScrollArea):
-    """集中管理 FFmpeg、硬件加速、模型目录与 Fluent 主题外观。"""
+    """集中管理 FFmpeg、硬件加速、最优配置一键应用、模型目录与 Fluent 主题外观。"""
 
     log_emitted = Signal(str)
     hardware_report_ready = Signal(object)  # HardwareReport
+    parallax_accel_changed = Signal(str)
     models_dir_changed = Signal()
 
     def __init__(self, config_manager: ConfigManager, parent=None) -> None:
@@ -46,6 +54,7 @@ class SettingsView(ScrollArea):
         self.setObjectName("settingsView")
         self.config_manager = config_manager
         self.hw_worker: Optional[HardwareCheckWorker] = None
+        self.diag_worker: Optional[GpuDiagnosticsWorker] = None
 
         self._init_ui()
         self._load_from_config()
@@ -61,14 +70,16 @@ class SettingsView(ScrollArea):
         root.setSpacing(16)
 
         root.addWidget(TitleLabel("系统设置与硬件配置", container))
-        root.addWidget(CaptionLabel("配置 FFmpeg 路径、GPU 硬件加速、深度模型目录及界面主题，修改会自动保存。", container))
+        root.addWidget(
+            CaptionLabel("支持一键检测当前主机最优硬件加速方案并自动应用，所有配置实时持久化保存。", container)
+        )
 
-        # 卡片 1：FFmpeg 与硬件探测
+        # 卡片 1：FFmpeg 与一键最优配置
         ffmpeg_card = CardWidget(container)
         ff_layout = QVBoxLayout(ffmpeg_card)
         ff_layout.setContentsMargins(20, 16, 20, 16)
         ff_layout.setSpacing(12)
-        ff_layout.addWidget(SubtitleLabel("FFmpeg 与硬件探测", ffmpeg_card))
+        ff_layout.addWidget(SubtitleLabel("FFmpeg 与主机硬件检测", ffmpeg_card))
 
         ff_grid = QGridLayout()
         ff_grid.setHorizontalSpacing(16)
@@ -84,19 +95,23 @@ class SettingsView(ScrollArea):
         ff_row.addWidget(browse_ff_btn)
         ff_grid.addLayout(ff_row, 0, 1)
 
-        ff_grid.addWidget(BodyLabel("硬件探测与诊断:", ffmpeg_card), 1, 0)
+        ff_grid.addWidget(BodyLabel("硬件探测与优化:", ffmpeg_card), 1, 0)
         diag_row = QHBoxLayout()
-        self.scan_hw_btn = PrimaryPushButton(FluentIcon.SEARCH, "扫描硬件加速", ffmpeg_card)
+        self.optimize_hw_btn = PrimaryPushButton(FluentIcon.IOT, "一键检测并应用最优配置", ffmpeg_card)
+        self.scan_hw_btn = PushButton(FluentIcon.SEARCH, "仅扫描硬件", ffmpeg_card)
         self.gpu_diag_btn = PushButton(FluentIcon.INFO, "查看 GPU/FFmpeg 诊断", ffmpeg_card)
-        self.scan_hw_btn.clicked.connect(self.trigger_hardware_scan)
+        self.optimize_hw_btn.clicked.connect(lambda: self.trigger_hardware_scan(auto_apply=True))
+        self.scan_hw_btn.clicked.connect(lambda: self.trigger_hardware_scan(auto_apply=False))
         self.gpu_diag_btn.clicked.connect(self._show_gpu_diagnostics)
+        diag_row.addWidget(self.optimize_hw_btn)
         diag_row.addWidget(self.scan_hw_btn)
         diag_row.addWidget(self.gpu_diag_btn)
         diag_row.addStretch()
         ff_grid.addLayout(diag_row, 1, 1)
 
-        ff_grid.addWidget(BodyLabel("探测状态:", ffmpeg_card), 2, 0)
-        self.hw_summary_label = CaptionLabel("尚未扫描，点击「扫描硬件加速」自动检测可用设备", ffmpeg_card)
+        ff_grid.addWidget(BodyLabel("主机检测结果:", ffmpeg_card), 2, 0)
+        self.hw_summary_label = CaptionLabel("点击「一键检测并应用最优配置」自动适配当前主机 GPU 与 CPU", ffmpeg_card)
+        self.hw_summary_label.setWordWrap(True)
         ff_grid.addWidget(self.hw_summary_label, 2, 1)
 
         ff_layout.addLayout(ff_grid)
@@ -113,30 +128,37 @@ class SettingsView(ScrollArea):
         ac_grid.setHorizontalSpacing(16)
         ac_grid.setVerticalSpacing(12)
 
-        ac_grid.addWidget(BodyLabel("FFmpeg 通用解码/滤镜加速:", accel_card), 0, 0)
+        ac_grid.addWidget(BodyLabel("视差版视频编码加速:", accel_card), 0, 0)
+        self.parallax_accel_combo = ComboBox(accel_card)
+        self.parallax_accel_combo.setMinimumWidth(260)
+        self.parallax_accel_combo.addItem(PARALLAX_HW_LABELS["cpu"], userData="cpu")
+        self.parallax_accel_combo.currentIndexChanged.connect(self._on_parallax_accel_changed)
+        ac_grid.addWidget(self.parallax_accel_combo, 0, 1, alignment=Qt.AlignLeft)
+
+        ac_grid.addWidget(BodyLabel("FFmpeg 通用解码/滤镜加速:", accel_card), 1, 0)
         self.ffmpeg_accel_combo = ComboBox(accel_card)
-        self.ffmpeg_accel_combo.setMinimumWidth(240)
+        self.ffmpeg_accel_combo.setMinimumWidth(260)
         self.ffmpeg_accel_combo.addItem("cpu", userData="cpu")
         self.ffmpeg_accel_combo.currentIndexChanged.connect(self._save_config)
-        ac_grid.addWidget(self.ffmpeg_accel_combo, 0, 1, alignment=Qt.AlignLeft)
+        ac_grid.addWidget(self.ffmpeg_accel_combo, 1, 1, alignment=Qt.AlignLeft)
 
-        ac_grid.addWidget(BodyLabel("深度图 AI 推理设备:", accel_card), 1, 0)
+        ac_grid.addWidget(BodyLabel("深度图 AI 推理设备:", accel_card), 2, 0)
         self.depth_accel_combo = ComboBox(accel_card)
-        self.depth_accel_combo.setMinimumWidth(240)
+        self.depth_accel_combo.setMinimumWidth(260)
         self.depth_accel_combo.addItem("cpu (CPU 推理)", userData="cpu")
         self.depth_accel_combo.currentIndexChanged.connect(self._save_config)
-        ac_grid.addWidget(self.depth_accel_combo, 1, 1, alignment=Qt.AlignLeft)
+        ac_grid.addWidget(self.depth_accel_combo, 2, 1, alignment=Qt.AlignLeft)
 
-        ac_grid.addWidget(BodyLabel("立体视图生成加速:", accel_card), 2, 0)
+        ac_grid.addWidget(BodyLabel("立体视图生成加速:", accel_card), 3, 0)
         self.stereo_accel_combo = ComboBox(accel_card)
-        self.stereo_accel_combo.setMinimumWidth(240)
+        self.stereo_accel_combo.setMinimumWidth(260)
         self.stereo_accel_combo.addItem("cpu (CPU 向量化)", userData="cpu")
         self.stereo_accel_combo.addItem("cuda (OpenCV CUDA)", userData="cuda")
         self.stereo_accel_combo.addItem("opencl (OpenCL)", userData="opencl")
         self.stereo_accel_combo.currentIndexChanged.connect(self._save_config)
-        ac_grid.addWidget(self.stereo_accel_combo, 2, 1, alignment=Qt.AlignLeft)
+        ac_grid.addWidget(self.stereo_accel_combo, 3, 1, alignment=Qt.AlignLeft)
 
-        ac_grid.addWidget(BodyLabel("立体视图多线程并行:", accel_card), 3, 0)
+        ac_grid.addWidget(BodyLabel("立体视图多线程并行:", accel_card), 4, 0)
         par_row = QHBoxLayout()
         self.parallel_switch = SwitchButton(accel_card)
         self.parallel_switch.setOnText("启用")
@@ -152,7 +174,7 @@ class SettingsView(ScrollArea):
         par_row.addWidget(BodyLabel("工作线程:", accel_card))
         par_row.addWidget(self.workers_spin)
         par_row.addStretch()
-        ac_grid.addLayout(par_row, 3, 1)
+        ac_grid.addLayout(par_row, 4, 1)
 
         ac_layout.addLayout(ac_grid)
         root.addWidget(accel_card)
@@ -183,7 +205,7 @@ class SettingsView(ScrollArea):
 
         mgrid.addWidget(BodyLabel("Fluent 主题模式:", misc_card), 1, 0)
         self.theme_combo = ComboBox(misc_card)
-        self.theme_combo.setMinimumWidth(240)
+        self.theme_combo.setMinimumWidth(260)
         self.theme_combo.addItem("跟随系统", userData="auto")
         self.theme_combo.addItem("浅色模式 (Light)", userData="light")
         self.theme_combo.addItem("深色模式 (Dark)", userData="dark")
@@ -208,9 +230,15 @@ class SettingsView(ScrollArea):
         t_idx = self.theme_combo.findData(cfg.theme_mode)
         self.theme_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
 
+    def _on_parallax_accel_changed(self) -> None:
+        self._save_config()
+        val = self.parallax_accel_combo.currentData() or "cpu"
+        self.parallax_accel_changed.emit(val)
+
     def _save_config(self) -> None:
         cfg = self.config_manager.config
         cfg.ffmpeg_path = self.ffmpeg_edit.text().strip()
+        cfg.parallax_hw_accel = self.parallax_accel_combo.currentData() or "cpu"
         cfg.ffmpeg_hw_accel = self.ffmpeg_accel_combo.currentData() or "cpu"
         cfg.depth_hw_accel = self.depth_accel_combo.currentData() or "cpu"
         cfg.stereo_hw_accel = self.stereo_accel_combo.currentData() or "cpu"
@@ -229,7 +257,7 @@ class SettingsView(ScrollArea):
         self.ffmpeg_edit.setText(path)
         self._save_config()
         self.log_emitted.emit(f"[设置] 已更新 FFmpeg 路径: {path}")
-        self.trigger_hardware_scan()
+        self.trigger_hardware_scan(auto_apply=False)
 
     def _browse_models_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "选择深度模型存放目录")
@@ -254,29 +282,61 @@ class SettingsView(ScrollArea):
             setTheme(Theme.AUTO)
         self._save_config()
 
-    def trigger_hardware_scan(self) -> None:
+    def stop_if_running(self) -> None:
+        for worker in (self.hw_worker, self.diag_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(2000)
+
+    def trigger_hardware_scan(self, auto_apply: bool = False) -> None:
         self._save_config()
         if self.hw_worker is not None and self.hw_worker.isRunning():
             return
         self.scan_hw_btn.setEnabled(False)
-        self.hw_summary_label.setText("正在探测 FFmpeg 编码器与 GPU 环境...")
+        self.optimize_hw_btn.setEnabled(False)
+        self.hw_summary_label.setText(
+            "正在后台检测主机 GPU、FFmpeg 与 CUDA 环境..." if not auto_apply else "正在检测并计算当前主机最优硬件配置..."
+        )
 
-        self.hw_worker = HardwareCheckWorker(self.config_manager.config.ffmpeg_path, self)
+        self.hw_worker = HardwareCheckWorker(
+            self.config_manager.config.ffmpeg_path,
+            auto_apply=auto_apply,
+            parent=self,
+        )
         self.hw_worker.log_message.connect(self.log_emitted.emit)
-        self.hw_worker.report_ready.connect(self._on_hardware_report)
+        self.hw_worker.report_ready.connect(
+            lambda report, apply_flag=auto_apply: self._on_hardware_report(report, apply_flag)
+        )
         self.hw_worker.start()
 
-    def _on_hardware_report(self, report: HardwareReport) -> None:
+    def _set_combo_by_data(self, combo: ComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+    def _on_hardware_report(self, report: HardwareReport, auto_apply: bool) -> None:
         self.scan_hw_btn.setEnabled(True)
+        self.optimize_hw_btn.setEnabled(True)
         cfg = self.config_manager.config
+
+        # 更新视差编码下拉框
+        self.parallax_accel_combo.blockSignals(True)
+        self.parallax_accel_combo.clear()
+        for enc in report.ffmpeg_encoders:
+            self.parallax_accel_combo.addItem(PARALLAX_HW_LABELS.get(enc, enc), userData=enc)
+        self._set_combo_by_data(
+            self.parallax_accel_combo,
+            report.optimal.parallax_hw_accel if auto_apply else cfg.parallax_hw_accel,
+        )
+        self.parallax_accel_combo.blockSignals(False)
 
         # 更新 FFmpeg 硬件解码下拉框
         self.ffmpeg_accel_combo.blockSignals(True)
         self.ffmpeg_accel_combo.clear()
         for acc in report.ffmpeg_hwaccels:
             self.ffmpeg_accel_combo.addItem(acc, userData=acc)
-        idx = self.ffmpeg_accel_combo.findData(cfg.ffmpeg_hw_accel)
-        self.ffmpeg_accel_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._set_combo_by_data(
+            self.ffmpeg_accel_combo,
+            report.optimal.ffmpeg_hw_accel if auto_apply else cfg.ffmpeg_hw_accel,
+        )
         self.ffmpeg_accel_combo.blockSignals(False)
 
         # 更新深度图 AI 推理设备下拉框
@@ -285,26 +345,61 @@ class SettingsView(ScrollArea):
         self.depth_accel_combo.addItem("cpu (CPU 推理)", userData="cpu")
         if report.torch_cuda_available:
             self.depth_accel_combo.addItem(f"cuda ({report.cuda_device_name})", userData="cuda")
-        d_idx = self.depth_accel_combo.findData(cfg.depth_hw_accel)
-        if d_idx < 0 and report.torch_cuda_available:
-            d_idx = 1
-        self.depth_accel_combo.setCurrentIndex(d_idx if d_idx >= 0 else 0)
+        target_depth = report.optimal.depth_hw_accel if auto_apply else cfg.depth_hw_accel
+        self._set_combo_by_data(self.depth_accel_combo, target_depth)
         self.depth_accel_combo.blockSignals(False)
+
+        # 若为一键最优模式，同时应用立体视图加速与推荐线程数
+        if auto_apply:
+            self.stereo_accel_combo.blockSignals(True)
+            self._set_combo_by_data(self.stereo_accel_combo, report.optimal.stereo_hw_accel)
+            self.stereo_accel_combo.blockSignals(False)
+
+            self.parallel_switch.blockSignals(True)
+            self.parallel_switch.setChecked(report.optimal.stereo_parallel)
+            self.parallel_switch.blockSignals(False)
+
+            self.workers_spin.blockSignals(True)
+            self.workers_spin.setValue(report.optimal.stereo_workers)
+            self.workers_spin.setEnabled(report.optimal.stereo_parallel)
+            self.workers_spin.blockSignals(False)
 
         self._save_config()
 
-        enc_text = ", ".join(report.ffmpeg_encoders)
+        gpu_text = ", ".join(report.host_gpus) if report.host_gpus else "未检测到独显"
         cuda_text = report.cuda_device_name if report.torch_cuda_available else "不可用"
         self.hw_summary_label.setText(
-            f"FFmpeg: {'就绪' if report.ffmpeg_valid else '未配置'}  ·  编码器: {enc_text}  ·  PyTorch CUDA: {cuda_text}"
+            f"主机 GPU: {gpu_text}  ·  PyTorch CUDA: {cuda_text}\n"
+            f"推荐最优配置: {report.optimal.summary}"
         )
         self.hardware_report_ready.emit(report)
+
+        if auto_apply:
+            self.parallax_accel_changed.emit(cfg.parallax_hw_accel)
+            InfoBar.success(
+                "已应用主机最优配置",
+                report.optimal.summary,
+                parent=self,
+                duration=4500,
+                position=InfoBarPosition.TOP,
+            )
 
     def _show_gpu_diagnostics(self) -> None:
         ffmpeg_path = self.config_manager.config.ffmpeg_path
         if not ffmpeg_path or not os.path.exists(ffmpeg_path):
             InfoBar.warning("未配置 FFmpeg", "请先选择有效的 ffmpeg.exe 路径", parent=self, position=InfoBarPosition.TOP)
             return
-        diagnostics = collect_gpu_diagnostics(ffmpeg_path)
+        if self.diag_worker is not None and self.diag_worker.isRunning():
+            return
+
+        self.gpu_diag_btn.setEnabled(False)
+        self.gpu_diag_btn.setText("正在采集诊断...")
+        self.diag_worker = GpuDiagnosticsWorker(ffmpeg_path, self)
+        self.diag_worker.diagnostics_ready.connect(self._on_diagnostics_ready)
+        self.diag_worker.start()
+
+    def _on_diagnostics_ready(self, diagnostics: dict) -> None:
+        self.gpu_diag_btn.setEnabled(True)
+        self.gpu_diag_btn.setText("查看 GPU/FFmpeg 诊断")
         dlg = GpuInfoDialog(diagnostics, parent=self.window())
         dlg.exec()

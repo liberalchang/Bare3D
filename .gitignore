@@ -1,6 +1,11 @@
 # 原始仓库与参考资料（严禁提交）
 原始代码/
 _inspect.py
+_test_*.py
+
+# 本地 FFmpeg 二进制目录（体积大，不纳入 Git）
+ffmpeg/
+ffmpeg-*/
 
 # 模型权重文件（体积大，不纳入 Git）
 models/*.pt

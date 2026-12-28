@@ -31,8 +31,8 @@ class Bare3DMainWindow(FluentWindow):
         self._init_views()
         self._connect_signals()
 
-        # 窗口显示后自动在后台执行一次硬件加速探测
-        QTimer.singleShot(350, self.settings_view.trigger_hardware_scan)
+        # 窗口显示后在后台非阻塞执行一次轻量硬件探测
+        QTimer.singleShot(400, lambda: self.settings_view.trigger_hardware_scan(auto_apply=False))
 
     def _init_window(self) -> None:
         self.setWindowTitle(f"{__app_name__} v{__version__} · 裸眼 3D 视频工作室")
@@ -79,11 +79,17 @@ class Bare3DMainWindow(FluentWindow):
             view.log_emitted.connect(self.log_view.append_log)
 
         self.settings_view.hardware_report_ready.connect(self._on_hardware_report)
+        self.settings_view.parallax_accel_changed.connect(self._sync_parallax_accel)
         self.settings_view.models_dir_changed.connect(self.depth_view.refresh_models)
         self.depth_view.stereo_videos_ready.connect(self.merge_view.prefill_stereo_videos)
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
         self.parallax_view.update_available_encoders(report.ffmpeg_encoders)
+
+    def _sync_parallax_accel(self, accel: str) -> None:
+        idx = self.parallax_view.hw_combo.findData(accel)
+        if idx >= 0:
+            self.parallax_view.hw_combo.setCurrentIndex(idx)
 
     def _has_running_tasks(self) -> bool:
         return any(
@@ -103,4 +109,5 @@ class Bare3DMainWindow(FluentWindow):
                 return
             for v in (self.parallax_view, self.depth_view, self.merge_view, self.crop_view):
                 v.stop_if_running()
+        self.settings_view.stop_if_running()
         event.accept()
