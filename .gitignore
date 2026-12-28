@@ -1,0 +1,49 @@
+# 原始仓库与参考资料（严禁提交）
+原始代码/
+_inspect.py
+
+# 模型权重文件（体积大，不纳入 Git）
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.ckpt
+models/*.safetensors
+
+# 临时视频与处理产物
+frames/
+depth/
+left_eye/
+right_eye/
+output/
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.wmv
+
+# 本地配置文件（含本机 FFmpeg 路径等）
+config.json
+.bare3d_config.json
+
+# Python 构建与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# IDE & 系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,30 @@
+"""Bare3D 核心视频处理与硬件检测引擎。"""
+
+from .crop_calculator import CropMethod, CropParams, VideoInfo, calculate_crop_params, closest_ratio_label
+from .depth_pipeline import DepthPipelineConfig, DepthPipelineWorker
+from .depth_worker import DepthMapWorker, scan_local_models
+from .ffmpeg_service import FFmpegService, VideoCropWorker, VideoMergeWorker
+from .hardware import HardwareCheckWorker, HardwareReport, collect_gpu_diagnostics
+from .parallax_worker import ParallaxConfig, ParallaxWorker
+from .stereo_worker import StereoViewWorker
+
+__all__ = [
+    "CropMethod",
+    "CropParams",
+    "VideoInfo",
+    "calculate_crop_params",
+    "closest_ratio_label",
+    "DepthPipelineConfig",
+    "DepthPipelineWorker",
+    "DepthMapWorker",
+    "scan_local_models",
+    "FFmpegService",
+    "VideoCropWorker",
+    "VideoMergeWorker",
+    "HardwareCheckWorker",
+    "HardwareReport",
+    "collect_gpu_diagnostics",
+    "ParallaxConfig",
+    "ParallaxWorker",
+    "StereoViewWorker",
+]

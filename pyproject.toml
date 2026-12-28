@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bare3d"
+version = "2.0.0"
+description = "统一裸眼 3D 视频制作桌面工具（融合时间视差版与 AI 深度图版），基于 PySide6-Fluent-Widgets-Liber 构建"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [
+    { name = "liberalchang" }
+]
+dependencies = [
+    "PySide6>=6.6.0",
+    "PySide6-Fluent-Widgets-Liber>=1.11.3.post1",
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+depth = [
+    "opencv-python>=4.9.0",
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.gui-scripts]
+bare3d = "bare3d.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

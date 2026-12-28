@@ -1,0 +1,106 @@
+"""Bare3D 主窗口：基于 PySide6-Fluent-Widgets-Liber 的 FluentWindow 统一架构。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QCloseEvent
+from qfluentwidgets import FluentIcon, FluentWindow, MessageBox, NavigationItemPosition
+
+from bare3d import __app_name__, __version__
+from bare3d.config import ConfigManager
+from bare3d.core import HardwareReport
+from bare3d.resources import get_app_icon
+from bare3d.ui.views import (
+    CropView,
+    DepthView,
+    LogView,
+    MergeView,
+    ParallaxView,
+    SettingsView,
+)
+
+
+class Bare3DMainWindow(FluentWindow):
+    """统一整合视差版、深度图版、左右眼合并、视频裁切、日志与设置的 Fluent 主窗口。"""
+
+    def __init__(self, config_manager: ConfigManager) -> None:
+        super().__init__()
+        self.config_manager = config_manager
+
+        self._init_window()
+        self._init_views()
+        self._connect_signals()
+
+        # 窗口显示后自动在后台执行一次硬件加速探测
+        QTimer.singleShot(350, self.settings_view.trigger_hardware_scan)
+
+    def _init_window(self) -> None:
+        self.setWindowTitle(f"{__app_name__} v{__version__} · 裸眼 3D 视频工作室")
+        self.setWindowIcon(get_app_icon())
+        self.resize(1120, 760)
+        self.setMinimumSize(920, 640)
+
+    def _init_views(self) -> None:
+        self.parallax_view = ParallaxView(self.config_manager, self)
+        self.depth_view = DepthView(self.config_manager, self)
+        self.merge_view = MergeView(self.config_manager, self)
+        self.crop_view = CropView(self.config_manager, self)
+        self.log_view = LogView(self)
+        self.settings_view = SettingsView(self.config_manager, self)
+
+        # 主功能导航区
+        self.addSubInterface(self.parallax_view, FluentIcon.MOVIE, "视差版 3D")
+        self.addSubInterface(self.depth_view, FluentIcon.ROBOT, "深度图版 3D")
+        self.addSubInterface(self.merge_view, FluentIcon.ALIGNMENT, "左右眼合并")
+        self.addSubInterface(self.crop_view, FluentIcon.CUT, "视频裁切")
+
+        # 底部系统导航区
+        self.addSubInterface(
+            self.log_view,
+            FluentIcon.COMMAND_PROMPT,
+            "运行日志",
+            NavigationItemPosition.BOTTOM,
+        )
+        self.addSubInterface(
+            self.settings_view,
+            FluentIcon.SETTING,
+            "系统设置",
+            NavigationItemPosition.BOTTOM,
+        )
+
+    def _connect_signals(self) -> None:
+        for view in (
+            self.parallax_view,
+            self.depth_view,
+            self.merge_view,
+            self.crop_view,
+            self.settings_view,
+        ):
+            view.log_emitted.connect(self.log_view.append_log)
+
+        self.settings_view.hardware_report_ready.connect(self._on_hardware_report)
+        self.settings_view.models_dir_changed.connect(self.depth_view.refresh_models)
+        self.depth_view.stereo_videos_ready.connect(self.merge_view.prefill_stereo_videos)
+
+    def _on_hardware_report(self, report: HardwareReport) -> None:
+        self.parallax_view.update_available_encoders(report.ffmpeg_encoders)
+
+    def _has_running_tasks(self) -> bool:
+        return any(
+            v.is_running()
+            for v in (self.parallax_view, self.depth_view, self.merge_view, self.crop_view)
+        )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._has_running_tasks():
+            box = MessageBox(
+                "确认退出",
+                "当前仍有视频处理任务正在运行，退出将立即终止所有任务，确定退出吗？",
+                self,
+            )
+            if not box.exec():
+                event.ignore()
+                return
+            for v in (self.parallax_view, self.depth_view, self.merge_view, self.crop_view):
+                v.stop_if_running()
+        event.accept()

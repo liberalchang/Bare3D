@@ -1,0 +1,11 @@
+# 核心 UI 与基础依赖（使用 liberalchang 维护的 PySide6 Fluent 组件库）
+PySide6>=6.6.0
+PySide6-Fluent-Widgets-Liber>=1.11.3.post1
+numpy>=1.26.0
+Pillow>=10.0.0
+
+# 深度图版（AI 深度估计 + 立体视图生成）依赖
+# 如需 CUDA GPU 加速，请按本机 CUDA 版本从 PyTorch 官网安装对应 torch / torchvision
+opencv-python>=4.9.0
+torch>=2.2.0
+torchvision>=0.17.0
