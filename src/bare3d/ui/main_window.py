@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QCursor
+from PySide6.QtWidgets import QApplication
 from qfluentwidgets import FluentIcon, FluentWindow, MessageBox, NavigationItemPosition
 
 from bare3d import __app_name__, __version__
 from bare3d.config import ConfigManager
 from bare3d.core import HardwareReport
+from bare3d.core.ai_env_manager import check_ai_runtime_status
 from bare3d.resources import get_app_icon
+from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
 from bare3d.ui.views import (
     CropView,
     DepthView,
@@ -31,14 +34,28 @@ class Bare3DMainWindow(FluentWindow):
         self._init_views()
         self._connect_signals()
 
-        # 窗口显示后在后台非阻塞执行一次轻量硬件探测
+        # 窗口显示后在后台非阻塞执行轻量硬件探测、AI 依赖检查与静默更新检查
         QTimer.singleShot(400, lambda: self.settings_view.trigger_hardware_scan(auto_apply=False))
+        QTimer.singleShot(850, self._check_ai_runtime_on_startup)
+        QTimer.singleShot(2500, self._auto_check_update_on_startup)
 
     def _init_window(self) -> None:
         self.setWindowTitle(f"{__app_name__} v{__version__} · 裸眼 3D 视频工作室")
         self.setWindowIcon(get_app_icon())
         self.resize(1120, 760)
         self.setMinimumSize(920, 640)
+        self._center_on_screen()
+
+    def _center_on_screen(self) -> None:
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        w = min(self.width(), geo.width())
+        h = min(self.height(), geo.height())
+        if w != self.width() or h != self.height():
+            self.resize(w, h)
+        self.move(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2)
 
     def _init_views(self) -> None:
         self.parallax_view = ParallaxView(self.config_manager, self)
@@ -82,6 +99,23 @@ class Bare3DMainWindow(FluentWindow):
         self.settings_view.parallax_accel_changed.connect(self._sync_parallax_accel)
         self.settings_view.models_dir_changed.connect(self.depth_view.refresh_models)
         self.depth_view.stereo_videos_ready.connect(self.merge_view.prefill_stereo_videos)
+
+    def _check_ai_runtime_on_startup(self) -> None:
+        status = check_ai_runtime_status()
+        if status.is_ready:
+            return
+        self.log_view.append_log(
+            f"[环境检测] 检测到缺失 AI 深度推理依赖: {', '.join(status.missing_packages)}（推荐后端: {status.recommended_cuda_tag}）"
+        )
+        dlg = AIRuntimeSetupDialog(status, self)
+        dlg.exec()
+        if dlg.install_succeeded:
+            self.settings_view.trigger_hardware_scan(auto_apply=True)
+            self.depth_view.refresh_models()
+
+    def _auto_check_update_on_startup(self) -> None:
+        if self.config_manager.config.auto_check_update:
+            self.settings_view.trigger_update_check(silent=True)
 
     def _on_hardware_report(self, report: HardwareReport) -> None:
         self.parallax_view.update_available_encoders(report.ffmpeg_encoders)

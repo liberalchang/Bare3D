@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -32,6 +33,33 @@ def _normalize_hwaccel(hw_accel: str) -> str:
     return token if token else "cpu"
 
 
+def _safe_remove_file(path: str) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def select_video_encoder(hw_accel: str, width: int = 0, height: int = 0) -> list[str]:
+    """根据硬件加速模式与分辨率选择最优编码器参数（超 4096px 自动切换 HEVC 防 NVENC 超限）。"""
+    acc = _normalize_hwaccel(hw_accel)
+    over_4k = width > 4096 or height > 4096
+    if acc in ("cuda", "nvidia", "nvenc"):
+        if over_4k:
+            return ["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "22", "-tag:v", "hvc1"]
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+    if acc == "qsv":
+        if over_4k:
+            return ["-c:v", "hevc_qsv", "-preset", "medium", "-global_quality", "22"]
+        return ["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "21"]
+    if acc in ("amd", "amf"):
+        if over_4k:
+            return ["-c:v", "hevc_amf", "-quality", "balanced"]
+        return ["-c:v", "h264_amf", "-quality", "balanced"]
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
+
+
 class FFmpegService:
     """无状态的 FFmpeg/FFprobe 核心操作封装，支持进度回调、日志回调与取消检测。"""
 
@@ -41,7 +69,96 @@ class FFmpegService:
         self.current_process: Optional[subprocess.Popen] = None
 
     def cancel_current(self) -> None:
-        terminate_process(self.current_process)
+        proc = self.current_process
+        if proc is not None:
+            threading.Thread(target=terminate_process, args=(proc,), daemon=True).start()
+
+    def open_frame_reader(
+        self,
+        input_video: str,
+        fps: int,
+        hw_accel: str = "cpu",
+        log: Optional[LogCallback] = None,
+    ) -> subprocess.Popen:
+        """以零落盘流式管道输出原始 BGR24 视频帧到 stdout。"""
+        accel = _normalize_hwaccel(hw_accel)
+        cmd = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error"]
+        if accel != "cpu":
+            cmd.extend(["-hwaccel", accel])
+        cmd.extend(
+            [
+                "-i",
+                input_video,
+                "-vf",
+                f"fps={fps}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "pipe:1",
+            ]
+        )
+        if log:
+            log(f"启动流式解码管道 ({accel}): {' '.join(cmd)}")
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=10**7,
+            **hidden_subprocess_kwargs(),
+        )
+
+    def open_frame_writer(
+        self,
+        output_video: str,
+        width: int,
+        height: int,
+        fps: int,
+        audio_source: str = "",
+        hw_accel: str = "cpu",
+        log: Optional[LogCallback] = None,
+    ) -> subprocess.Popen:
+        """以零落盘流式管道从 stdin 接收 BGR24 帧并硬件编码为 MP4（可选保留原视频音轨）。"""
+        encoder_args = select_video_encoder(hw_accel, width=width, height=height)
+        cmd = [
+            self.ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(fps),
+            "-i",
+            "pipe:0",
+        ]
+        if audio_source and os.path.exists(audio_source):
+            cmd.extend(["-i", audio_source, "-map", "0:v:0", "-map", "1:a?", "-c:a", "copy", "-shortest"])
+        cmd.extend(
+            [
+                *encoder_args,
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                output_video,
+            ]
+        )
+        if log:
+            log(f"启动流式编码管道 ({encoder_args[1]}): {' '.join(cmd)}")
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=10**7,
+            **hidden_subprocess_kwargs(),
+        )
 
     def probe_video(self, video_path: str, log: Optional[LogCallback] = None) -> Optional[VideoInfo]:
         """使用 ffprobe 获取视频宽、高、时长、帧率与旋转信息。"""
@@ -101,10 +218,19 @@ class FFmpegService:
             for k, v in (video_stream.get("tags") or {}).items():
                 if k.lower() in ("rotate", "rotation"):
                     try:
-                        rotation = int(v)
+                        rotation = int(float(v))
                     except ValueError:
                         pass
-            if abs(rotation) in (90, 270):
+            # FFmpeg 5/6 默认将手机竖屏旋转角度存于 side_data_list 的 Display Matrix 中
+            if rotation == 0:
+                for sd in video_stream.get("side_data_list") or []:
+                    if "rotation" in sd:
+                        try:
+                            rotation = int(round(float(sd["rotation"])))
+                            break
+                        except (ValueError, TypeError):
+                            pass
+            if abs(rotation) % 180 == 90:
                 width, height = height, width
 
             return VideoInfo(width=width, height=height, duration=duration, fps=fps, rotation=rotation)
@@ -112,6 +238,35 @@ class FFmpegService:
             if log:
                 log(f"探测视频信息出错: {exc}")
             return None
+
+    def extract_single_frame(self, input_video: str, timestamp_sec: float = 0.0):
+        """按指定时间戳快速抽取单帧 BGR 图像（供单帧 3D/深度图即时预览使用）。"""
+        import cv2
+        import numpy as np
+
+        ts = max(0.0, float(timestamp_sec))
+        cmd = [
+            self.ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ts:.2f}",
+            "-i",
+            input_video,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=15, **hidden_subprocess_kwargs())
+        if res.returncode != 0 or not res.stdout:
+            return None
+        buf = np.frombuffer(res.stdout, dtype=np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
 
     def extract_frames(
         self,
@@ -212,14 +367,11 @@ class FFmpegService:
                     str(fps),
                     "-i",
                     pattern,
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-crf",
-                    "23",
+                    *select_video_encoder(attempt_accel),
                     "-pix_fmt",
                     "yuv420p",
+                    "-movflags",
+                    "+faststart",
                     "-y",
                     output_video,
                 ]
@@ -288,6 +440,10 @@ class FFmpegService:
             filter_complex = "[0:v][1:v]hstack=inputs=2"
 
         for attempt_accel in ([accel, "cpu"] if accel != "cpu" else ["cpu"]):
+            if is_cancelled and is_cancelled():
+                if log:
+                    log("用户已取消左右眼合并")
+                return False
             cmd = [self.ffmpeg_path]
             if attempt_accel != "cpu":
                 cmd.extend(["-hwaccel", attempt_accel])
@@ -299,14 +455,11 @@ class FFmpegService:
                     right_video,
                     "-filter_complex",
                     filter_complex,
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-crf",
-                    "23",
+                    *select_video_encoder(attempt_accel),
                     "-pix_fmt",
                     "yuv420p",
+                    "-movflags",
+                    "+faststart",
                     "-y",
                     output_video,
                 ]
@@ -314,7 +467,7 @@ class FFmpegService:
             if log:
                 log(f"执行左右眼合并命令 ({attempt_accel}): {' '.join(cmd)}")
 
-            self.current_process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -323,21 +476,33 @@ class FFmpegService:
                 errors="replace",
                 **hidden_subprocess_kwargs(),
             )
-            assert self.current_process.stdout is not None
-            for line in self.current_process.stdout:
-                if is_cancelled and is_cancelled():
-                    self.cancel_current()
-                    if log:
-                        log("用户已取消左右眼合并")
-                    return False
-                t_match = re.search(r"time=(\d+):(\d+):(\d+)\.(\d+)", line)
-                if t_match and duration > 0 and progress:
-                    h, m, s, cs = map(int, t_match.groups())
-                    cur = h * 3600 + m * 60 + s + cs / 100.0
-                    progress(min(int(cur / duration * 100), 99))
+            self.current_process = proc
+            try:
+                assert proc.stdout is not None
+                try:
+                    for line in proc.stdout:
+                        if is_cancelled and is_cancelled():
+                            self.cancel_current()
+                            if log:
+                                log("用户已取消左右眼合并")
+                            return False
+                        t_match = re.search(r"time=(\d+):(\d+):(\d+)\.(\d+)", line)
+                        if t_match and duration > 0 and progress:
+                            h, m, s, cs = map(int, t_match.groups())
+                            cur = h * 3600 + m * 60 + s + cs / 100.0
+                            progress(min(int(cur / duration * 100), 99))
+                except (OSError, ValueError):
+                    pass
+                rc = proc.wait()
+            finally:
+                if self.current_process is proc:
+                    self.current_process = None
 
-            rc = self.current_process.wait()
-            self.current_process = None
+            if is_cancelled and is_cancelled():
+                _safe_remove_file(output_video)
+                if log:
+                    log("用户已取消左右眼合并，已清理未完成文件")
+                return False
             if rc == 0:
                 if progress:
                     progress(100)
@@ -371,6 +536,10 @@ class FFmpegService:
             vf = f"crop={params.width}:{params.height}:{params.x}:{params.y}"
 
         for attempt_accel in ([accel, "cpu"] if accel != "cpu" else ["cpu"]):
+            if is_cancelled and is_cancelled():
+                if log:
+                    log("用户已取消视频裁切")
+                return False
             cmd = [self.ffmpeg_path, "-y"]
             if attempt_accel != "cpu":
                 cmd.extend(["-hwaccel", attempt_accel])
@@ -394,7 +563,7 @@ class FFmpegService:
             if log:
                 log(f"执行视频裁切命令 ({attempt_accel}): {' '.join(cmd)}")
 
-            self.current_process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -403,21 +572,33 @@ class FFmpegService:
                 errors="replace",
                 **hidden_subprocess_kwargs(),
             )
-            assert self.current_process.stdout is not None
-            for line in self.current_process.stdout:
-                if is_cancelled and is_cancelled():
-                    self.cancel_current()
-                    if log:
-                        log("用户已取消视频裁切")
-                    return False
-                t_match = re.search(r"time=(\d+):(\d+):(\d+)\.(\d+)", line)
-                if t_match and duration > 0 and progress:
-                    h, m, s, cs = map(int, t_match.groups())
-                    cur = h * 3600 + m * 60 + s + cs / 100.0
-                    progress(min(int(cur / duration * 100), 99))
+            self.current_process = proc
+            try:
+                assert proc.stdout is not None
+                try:
+                    for line in proc.stdout:
+                        if is_cancelled and is_cancelled():
+                            self.cancel_current()
+                            if log:
+                                log("用户已取消视频裁切")
+                            return False
+                        t_match = re.search(r"time=(\d+):(\d+):(\d+)\.(\d+)", line)
+                        if t_match and duration > 0 and progress:
+                            h, m, s, cs = map(int, t_match.groups())
+                            cur = h * 3600 + m * 60 + s + cs / 100.0
+                            progress(min(int(cur / duration * 100), 99))
+                except (OSError, ValueError):
+                    pass
+                rc = proc.wait()
+            finally:
+                if self.current_process is proc:
+                    self.current_process = None
 
-            rc = self.current_process.wait()
-            self.current_process = None
+            if is_cancelled and is_cancelled():
+                _safe_remove_file(output_video)
+                if log:
+                    log("用户已取消视频裁切，已清理未完成文件")
+                return False
             if rc == 0:
                 if progress:
                     progress(100)

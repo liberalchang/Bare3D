@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -55,6 +56,7 @@ class ParallaxView(ScrollArea):
         self.config_manager = config_manager
         self.input_files: List[str] = []
         self.custom_watermark_path: str = ""
+        self.last_output_dir: str = ""
         self.worker: Optional[ParallaxWorker] = None
 
         self._init_ui()
@@ -229,6 +231,10 @@ class ParallaxView(ScrollArea):
         action_layout.addWidget(self.progress_bar)
 
         ctrl_row = QHBoxLayout()
+        self.open_out_btn = PushButton(FluentIcon.FOLDER, "打开输出目录", action_card)
+        self.open_out_btn.setEnabled(False)
+        self.open_out_btn.clicked.connect(self._open_output_dir)
+        ctrl_row.addWidget(self.open_out_btn)
         ctrl_row.addStretch()
         self.cancel_btn = PushButton(FluentIcon.CANCEL, "取消任务", action_card)
         self.cancel_btn.setEnabled(False)
@@ -243,12 +249,14 @@ class ParallaxView(ScrollArea):
         root.addStretch()
 
     def update_available_encoders(self, encoders: List[str]) -> None:
-        current = self.hw_combo.currentData() or self.config_manager.config.parallax_hw_accel
+        preferred = self.config_manager.config.parallax_hw_accel or self.hw_combo.currentData() or "cpu"
+        self.hw_combo.blockSignals(True)
         self.hw_combo.clear()
         for key in encoders:
             self.hw_combo.addItem(HW_ENC_LABELS.get(key, key), userData=key)
-        idx = self.hw_combo.findData(current)
+        idx = self.hw_combo.findData(preferred)
         self.hw_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.hw_combo.blockSignals(False)
 
     def _refresh_file_list(self) -> None:
         self.file_list.clear()
@@ -324,7 +332,7 @@ class ParallaxView(ScrollArea):
     def stop_if_running(self) -> None:
         if self.is_running() and self.worker is not None:
             self.worker.stop()
-            self.worker.wait()
+            self.worker.wait(3000)
 
     def _start_task(self) -> None:
         ffmpeg_path = self.config_manager.config.ffmpeg_path
@@ -359,35 +367,46 @@ class ParallaxView(ScrollArea):
 
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
+        self.open_out_btn.setEnabled(False)
         self.progress_bar.setValue(0)
         self.percent_label.setText("0%")
 
         self.worker = ParallaxWorker(cfg, self)
-        self.worker.progress_updated.connect(self._on_progress)
+        self.worker.overall_progress.connect(self._on_overall_progress)
         self.worker.status_changed.connect(self.status_label.setText)
         self.worker.log_message.connect(self.log_emitted.emit)
         self.worker.finished_signal.connect(self._on_finished)
         self.worker.start()
 
     def _cancel_task(self) -> None:
-        if not self.is_running():
+        if not self.is_running() or self.worker is None:
             return
         box = MessageBox("确认取消", "确定要中止当前视差 3D 批量转换任务吗？", self.window())
         if box.exec():
+            self.cancel_btn.setEnabled(False)
             self.status_label.setText("正在中止任务...")
-            self.stop_if_running()
+            self.worker.stop()
 
-    def _on_progress(self, completed: int, total: int) -> None:
-        pct = int(completed / total * 100) if total > 0 else 0
+    def _on_overall_progress(self, pct: int, label: str) -> None:
         self.progress_bar.setValue(pct)
-        self.percent_label.setText(f"{completed}/{total} ({pct}%)")
+        self.percent_label.setText(label)
+
+    def _open_output_dir(self) -> None:
+        target = self.last_output_dir or self.output_dir_edit.text().strip()
+        if not target and self.input_files:
+            target = os.path.dirname(self.input_files[0])
+        if target and os.path.isdir(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     def _on_finished(self, ok: bool, message: str) -> None:
         self.start_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.status_label.setText(message)
+        if self.worker is not None and self.worker.last_output_dir:
+            self.last_output_dir = self.worker.last_output_dir
         if ok:
             self.progress_bar.setValue(100)
+            self.open_out_btn.setEnabled(bool(self.last_output_dir))
             InfoBar.success("处理完成", message, parent=self, duration=4000, position=InfoBarPosition.TOP)
         else:
             InfoBar.warning("任务结束", message, parent=self, duration=4000, position=InfoBarPosition.TOP)

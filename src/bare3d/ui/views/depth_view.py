@@ -1,4 +1,4 @@
-"""深度图版（AI 深度估计 + 立体视图生成）裸眼 3D 转换工作台。"""
+"""深度图版（AI 深度估计 + 时序稳定 + GPU/神经立体合成）裸眼 3D 转换工作台。"""
 
 from __future__ import annotations
 
@@ -28,16 +28,23 @@ from qfluentwidgets import (
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
+    TransparentPushButton,
 )
 
 from bare3d.config import ConfigManager
 from bare3d.core import (
+    STEREO_ENGINE_GPU_GRID,
+    STEREO_ENGINE_NEURAL_MLBW,
+    STEREO_ENGINE_OPENCV_CPU,
     DepthPipelineConfig,
     DepthPipelineWorker,
     FFmpegService,
+    detect_model_family,
     scan_local_models,
+    scan_stereo_models,
 )
 from bare3d.core.depth_worker import NO_MODEL_PLACEHOLDER
+from bare3d.ui.widgets import StereoPreviewDialog
 
 DEVICE_PRESETS = [
     ("手机 / 平板 (0.020 - 0.050)", 0.020, 0.050),
@@ -45,9 +52,60 @@ DEVICE_PRESETS = [
     ("影院 / VR 头显 (0.080 - 0.120)", 0.080, 0.120),
 ]
 
+QUALITY_PRESETS = [
+    {
+        "id": "fast",
+        "label": "极速档 · 快速预览（GPU 重映射，低时序平滑）",
+        "desc": "速度优先：启用 PyTorch GPU 重映射与 EMA 防闪烁，适合长视频快速预览与初筛。",
+        "stereo_engine": STEREO_ENGINE_GPU_GRID,
+        "ema_normalize": True,
+        "temporal_smooth": 0.15,
+        "edge_dilation": 1,
+        "occlusion_heal": False,
+    },
+    {
+        "id": "balanced",
+        "label": "均衡推荐 · 日常主力（GPU 重映射 + 边缘膨胀 + 遮挡修复）",
+        "desc": "推荐配置：6–8 GB 显存最佳平衡，兼顾流畅速度、帧间抗闪烁与前景边缘洁净度。",
+        "stereo_engine": STEREO_ENGINE_GPU_GRID,
+        "ema_normalize": True,
+        "temporal_smooth": 0.35,
+        "edge_dilation": 2,
+        "occlusion_heal": True,
+    },
+    {
+        "id": "high_quality",
+        "label": "高质量 · 时序深度 + 神经立体合成",
+        "desc": "画质优先：优先加载 models/stereo/ 神经立体模型（如 mlbw_l2.pt），未放置时自动启用强时序稳定 + GPU 高质量修复。",
+        "stereo_engine": STEREO_ENGINE_NEURAL_MLBW,
+        "ema_normalize": True,
+        "temporal_smooth": 0.45,
+        "edge_dilation": 3,
+        "occlusion_heal": True,
+    },
+]
+
+STEREO_ENGINE_OPTIONS = [
+    ("PyTorch GPU 高质量重映射（推荐）", STEREO_ENGINE_GPU_GRID),
+    ("神经立体合成（models/stereo）", STEREO_ENGINE_NEURAL_MLBW),
+    ("OpenCV CPU 兼容重映射", STEREO_ENGINE_OPENCV_CPU),
+]
+
+SBS_MODE_OPTIONS = [
+    ("Full-SBS 全宽并排（清晰度最高）", "full"),
+    ("Half-SBS 半宽并排（兼容 3D 电视/4K 省码率）", "half"),
+]
+
+FAMILY_BADGE = {
+    "video_depth_anything": "VDA 时序",
+    "depth_anything_v2": "DA-V2",
+    "midas": "MiDaS",
+    "torchscript": "TorchScript",
+}
+
 
 class DepthView(ScrollArea):
-    """深度图版工作台：分帧 -> AI 深度图 -> 左右眼视角 -> 合成视频 -> 可选自动合并。"""
+    """深度图版工作台：三线程异步零落盘流式管道 · 单帧预览 · Full/Half-SBS 与参数持久化。"""
 
     log_emitted = Signal(str)
     stereo_videos_ready = Signal(str, str)  # left_video, right_video
@@ -59,9 +117,14 @@ class DepthView(ScrollArea):
         self.worker: Optional[DepthPipelineWorker] = None
         self.min_strength = 0.020
         self.max_strength = 0.050
+        self._model_names: list[str] = []
+        self._applying_preset = False
+        self._video_duration: float = 0.0
+        self._last_output_dir: str = ""
 
         self._init_ui()
         self.refresh_models()
+        self._load_saved_preferences()
         self.enableTransparentBackground()
 
     def _init_ui(self) -> None:
@@ -77,17 +140,17 @@ class DepthView(ScrollArea):
         root.addWidget(TitleLabel("深度图版 · AI 裸眼 3D 生成", container))
         root.addWidget(
             CaptionLabel(
-                "通过深度学习模型逐帧预测景深并生成真实左右眼视差，支持一键自动合并为并排裸眼 3D 视频。",
+                "三线程异步零落盘流式直出：AI 深度估计 → 跨帧 EMA 防闪烁与时序稳定 → PyTorch GPU / 神经立体合成 → 硬件编码并保留原音轨。",
                 container,
             )
         )
 
-        # 卡片 1：输入视频与模型设置
+        # ==================== 卡片 1：输入视频、质量档位与深度模型 ====================
         input_card = CardWidget(container)
         input_layout = QVBoxLayout(input_card)
         input_layout.setContentsMargins(20, 16, 20, 16)
         input_layout.setSpacing(12)
-        input_layout.addWidget(SubtitleLabel("视频与深度模型", input_card))
+        input_layout.addWidget(SubtitleLabel("视频、质量档位与深度引擎", input_card))
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
@@ -105,8 +168,19 @@ class DepthView(ScrollArea):
         video_row.addWidget(self.browse_video_btn)
         grid.addLayout(video_row, 0, 1)
 
-        # 帧率
-        grid.addWidget(BodyLabel("采样帧率 (FPS):", input_card), 1, 0)
+        # 输出目录
+        grid.addWidget(BodyLabel("输出目录:", input_card), 1, 0)
+        out_row = QHBoxLayout()
+        self.output_dir_edit = LineEdit(input_card)
+        self.output_dir_edit.setPlaceholderText("留空则默认保存到输入视频所在目录")
+        self.browse_out_btn = PushButton(FluentIcon.FOLDER, "选择目录", input_card)
+        self.browse_out_btn.clicked.connect(self._select_output_dir)
+        out_row.addWidget(self.output_dir_edit, 1)
+        out_row.addWidget(self.browse_out_btn)
+        grid.addLayout(out_row, 1, 1)
+
+        # 采样帧率
+        grid.addWidget(BodyLabel("采样帧率 (FPS):", input_card), 2, 0)
         fps_row = QHBoxLayout()
         self.fps_spin = SpinBox(input_card)
         self.fps_spin.setRange(1, 120)
@@ -117,27 +191,45 @@ class DepthView(ScrollArea):
         fps_row.addSpacing(8)
         fps_row.addWidget(self.video_meta_label)
         fps_row.addStretch()
-        grid.addLayout(fps_row, 1, 1)
+        grid.addLayout(fps_row, 2, 1)
+
+        # 质量档位预设
+        grid.addWidget(BodyLabel("管线质量档位:", input_card), 3, 0)
+        preset_col = QVBoxLayout()
+        preset_col.setSpacing(4)
+        self.preset_combo = ComboBox(input_card)
+        self.preset_combo.setMinimumWidth(380)
+        for p in QUALITY_PRESETS:
+            self.preset_combo.addItem(p["label"])
+        self.preset_combo.currentIndexChanged.connect(self._apply_quality_preset)
+        self.preset_desc_label = CaptionLabel("", input_card)
+        self.preset_desc_label.setWordWrap(True)
+        preset_col.addWidget(self.preset_combo, alignment=Qt.AlignLeft)
+        preset_col.addWidget(self.preset_desc_label)
+        grid.addLayout(preset_col, 3, 1)
 
         # 深度模型
-        grid.addWidget(BodyLabel("深度估计模型:", input_card), 2, 0)
+        grid.addWidget(BodyLabel("深度估计模型:", input_card), 4, 0)
         model_row = QHBoxLayout()
         self.model_combo = ComboBox(input_card)
-        self.model_combo.setMinimumWidth(260)
+        self.model_combo.setMinimumWidth(280)
+        self.download_model_btn = PushButton(FluentIcon.DOWNLOAD, "下载模型", input_card)
         self.refresh_model_btn = PushButton(FluentIcon.SYNC, "刷新模型", input_card)
         self.open_models_btn = PushButton(FluentIcon.FOLDER, "打开模型目录", input_card)
+        self.download_model_btn.clicked.connect(self._open_model_downloader)
         self.refresh_model_btn.clicked.connect(self.refresh_models)
         self.open_models_btn.clicked.connect(self._open_models_dir)
         model_row.addWidget(self.model_combo)
+        model_row.addWidget(self.download_model_btn)
         model_row.addWidget(self.refresh_model_btn)
         model_row.addWidget(self.open_models_btn)
         model_row.addStretch()
-        grid.addLayout(model_row, 2, 1)
+        grid.addLayout(model_row, 4, 1)
 
         input_layout.addLayout(grid)
         root.addWidget(input_card)
 
-        # 卡片 2：视差强度与输出选项
+        # ==================== 卡片 2：立体视差、会聚面与输出选项 ====================
         stereo_card = CardWidget(container)
         stereo_layout = QVBoxLayout(stereo_card)
         stereo_layout.setContentsMargins(20, 16, 20, 16)
@@ -170,13 +262,32 @@ class DepthView(ScrollArea):
         slider_row.addWidget(self.strength_value_label)
         sgrid.addLayout(slider_row, 1, 1)
 
-        # 自动合并并排 3D
-        sgrid.addWidget(BodyLabel("完成后自动合并 3D:", stereo_card), 2, 0)
+        # 会聚面（出屏/入屏平衡）
+        sgrid.addWidget(BodyLabel("会聚面 (出屏平衡):", stereo_card), 2, 0)
+        conv_row = QHBoxLayout()
+        self.convergence_slider = Slider(Qt.Horizontal, stereo_card)
+        self.convergence_slider.setRange(0, 100)
+        self.convergence_slider.setValue(50)
+        self.convergence_slider.valueChanged.connect(self._update_convergence_label)
+        self.convergence_value_label = StrongBodyLabel("0.50 (均衡)", stereo_card)
+        self.convergence_value_label.setMinimumWidth(96)
+        conv_row.addWidget(self.convergence_slider, 1)
+        conv_row.addWidget(self.convergence_value_label)
+        sgrid.addLayout(conv_row, 2, 1)
+
+        # 输出格式（Full-SBS / Half-SBS + 自动合并 + 分隔线）
+        sgrid.addWidget(BodyLabel("输出格式:", stereo_card), 3, 0)
         merge_row = QHBoxLayout()
         self.auto_merge_switch = SwitchButton(stereo_card)
         self.auto_merge_switch.setChecked(True)
-        self.auto_merge_switch.setOnText("自动合并")
-        self.auto_merge_switch.setOffText("仅输出左右眼")
+        self.auto_merge_switch.setOnText("直出并排 3D")
+        self.auto_merge_switch.setOffText("分别输出左右眼")
+        self.sbs_mode_combo = ComboBox(stereo_card)
+        self.sbs_mode_combo.setMinimumWidth(260)
+        for label, code in SBS_MODE_OPTIONS:
+            self.sbs_mode_combo.addItem(label, userData=code)
+        self.auto_merge_switch.checkedChanged.connect(self.sbs_mode_combo.setEnabled)
+
         self.black_line_switch = SwitchButton(stereo_card)
         self.black_line_switch.setOnText("添加黑线")
         self.black_line_switch.setOffText("无分隔线")
@@ -186,32 +297,101 @@ class DepthView(ScrollArea):
         self.line_width_spin.setSuffix(" px")
         self.line_width_spin.setEnabled(False)
         self.black_line_switch.checkedChanged.connect(self.line_width_spin.setEnabled)
+
         merge_row.addWidget(self.auto_merge_switch)
+        merge_row.addSpacing(8)
+        merge_row.addWidget(self.sbs_mode_combo)
         merge_row.addSpacing(12)
         merge_row.addWidget(self.black_line_switch)
         merge_row.addWidget(self.line_width_spin)
         merge_row.addStretch()
-        sgrid.addLayout(merge_row, 2, 1)
-
-        # 自动清理中间帧
-        sgrid.addWidget(BodyLabel("完成后清理中间帧:", stereo_card), 3, 0)
-        self.clean_temp_switch = SwitchButton(stereo_card)
-        self.clean_temp_switch.setChecked(False)
-        self.clean_temp_switch.setOnText("自动清理")
-        self.clean_temp_switch.setOffText("保留中间目录")
-        sgrid.addWidget(self.clean_temp_switch, 3, 1, alignment=Qt.AlignLeft)
+        sgrid.addLayout(merge_row, 3, 1)
 
         stereo_layout.addLayout(sgrid)
+
+        # 可折叠：高级管线自定义区
+        self.adv_toggle_btn = TransparentPushButton(FluentIcon.DOWN, "展开高级管线自定义", stereo_card)
+        self.adv_toggle_btn.clicked.connect(self._toggle_advanced)
+        stereo_layout.addWidget(self.adv_toggle_btn, alignment=Qt.AlignLeft)
+
+        self.adv_panel = QWidget(stereo_card)
+        adv_grid = QGridLayout(self.adv_panel)
+        adv_grid.setContentsMargins(0, 4, 0, 0)
+        adv_grid.setHorizontalSpacing(16)
+        adv_grid.setVerticalSpacing(10)
+
+        # 立体合成引擎
+        adv_grid.addWidget(BodyLabel("立体合成引擎:", self.adv_panel), 0, 0)
+        engine_row = QHBoxLayout()
+        self.stereo_engine_combo = ComboBox(self.adv_panel)
+        self.stereo_engine_combo.setMinimumWidth(280)
+        for label, _ in STEREO_ENGINE_OPTIONS:
+            self.stereo_engine_combo.addItem(label)
+        self.open_stereo_dir_btn = PushButton(FluentIcon.FOLDER, "立体模型目录", self.adv_panel)
+        self.open_stereo_dir_btn.clicked.connect(self._open_stereo_models_dir)
+        self.stereo_model_hint = CaptionLabel("", self.adv_panel)
+        engine_row.addWidget(self.stereo_engine_combo)
+        engine_row.addWidget(self.open_stereo_dir_btn)
+        engine_row.addSpacing(8)
+        engine_row.addWidget(self.stereo_model_hint)
+        engine_row.addStretch()
+        adv_grid.addLayout(engine_row, 0, 1)
+
+        # EMA 防闪烁归一化 + 遮挡拉伸柔化
+        adv_grid.addWidget(BodyLabel("防闪烁与遮挡修复:", self.adv_panel), 1, 0)
+        flags_row = QHBoxLayout()
+        self.ema_switch = SwitchButton(self.adv_panel)
+        self.ema_switch.setChecked(True)
+        self.ema_switch.setOnText("EMA 防闪烁开")
+        self.ema_switch.setOffText("EMA 防闪烁关")
+        self.occlusion_switch = SwitchButton(self.adv_panel)
+        self.occlusion_switch.setChecked(True)
+        self.occlusion_switch.setOnText("遮挡柔化开")
+        self.occlusion_switch.setOffText("遮挡柔化关")
+        flags_row.addWidget(self.ema_switch)
+        flags_row.addSpacing(12)
+        flags_row.addWidget(self.occlusion_switch)
+        flags_row.addStretch()
+        adv_grid.addLayout(flags_row, 1, 1)
+
+        # 运动门控时序平滑
+        adv_grid.addWidget(BodyLabel("帧间时序平滑:", self.adv_panel), 2, 0)
+        temp_row = QHBoxLayout()
+        self.temporal_slider = Slider(Qt.Horizontal, self.adv_panel)
+        self.temporal_slider.setRange(0, 75)
+        self.temporal_slider.setValue(35)
+        self.temporal_slider.valueChanged.connect(self._update_temporal_label)
+        self.temporal_value_label = StrongBodyLabel("0.35", self.adv_panel)
+        self.temporal_value_label.setMinimumWidth(56)
+        temp_row.addWidget(self.temporal_slider, 1)
+        temp_row.addWidget(self.temporal_value_label)
+        adv_grid.addLayout(temp_row, 2, 1)
+
+        # 前景边缘膨胀
+        adv_grid.addWidget(BodyLabel("前景边缘膨胀:", self.adv_panel), 3, 0)
+        dilate_row = QHBoxLayout()
+        self.dilation_spin = SpinBox(self.adv_panel)
+        self.dilation_spin.setRange(0, 6)
+        self.dilation_spin.setValue(2)
+        self.dilation_spin.setSuffix(" px")
+        dilate_row.addWidget(self.dilation_spin)
+        dilate_row.addSpacing(8)
+        dilate_row.addWidget(CaptionLabel("消除前景边缘背景色渗出（推荐 1-3 px）", self.adv_panel))
+        dilate_row.addStretch()
+        adv_grid.addLayout(dilate_row, 3, 1)
+
+        self.adv_panel.setVisible(False)
+        stereo_layout.addWidget(self.adv_panel)
         root.addWidget(stereo_card)
 
-        # 卡片 3：流水线进度与控制
+        # ==================== 卡片 3：流水线进度与控制 ====================
         prog_card = CardWidget(container)
         prog_layout = QVBoxLayout(prog_card)
         prog_layout.setContentsMargins(20, 16, 20, 16)
         prog_layout.setSpacing(10)
 
         stage_row = QHBoxLayout()
-        self.stage_label = StrongBodyLabel("准备就绪", prog_card)
+        self.stage_label = StrongBodyLabel("准备就绪（三线程异步零落盘流式直出，不产生临时帧）", prog_card)
         self.stage_pct_label = CaptionLabel("当前阶段 0%", prog_card)
         stage_row.addWidget(self.stage_label)
         stage_row.addStretch()
@@ -234,12 +414,20 @@ class DepthView(ScrollArea):
         prog_layout.addWidget(self.overall_bar)
 
         btn_row = QHBoxLayout()
+        self.open_output_btn = PushButton(FluentIcon.FOLDER, "打开输出目录", prog_card)
+        self.open_output_btn.setEnabled(False)
+        self.open_output_btn.clicked.connect(self._open_last_output_dir)
+        btn_row.addWidget(self.open_output_btn)
         btn_row.addStretch()
+
+        self.preview_btn = PushButton(FluentIcon.VIEW, "单帧预览", prog_card)
+        self.preview_btn.clicked.connect(self._open_preview)
         self.cancel_btn = PushButton(FluentIcon.CANCEL, "取消任务", prog_card)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel_task)
         self.start_btn = PrimaryPushButton(FluentIcon.PLAY, "开始 AI 3D 转换", prog_card)
         self.start_btn.clicked.connect(self._start_task)
+        btn_row.addWidget(self.preview_btn)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.start_btn)
         prog_layout.addLayout(btn_row)
@@ -249,9 +437,84 @@ class DepthView(ScrollArea):
 
         self._on_device_changed(0)
 
+    def _load_saved_preferences(self) -> None:
+        cfg = self.config_manager.config
+        preset_idx = 1
+        for i, p in enumerate(QUALITY_PRESETS):
+            if p["id"] == cfg.depth_quality_preset:
+                preset_idx = i
+                break
+        self._apply_quality_preset(preset_idx)
+
+        dev_idx = max(0, min(len(DEVICE_PRESETS) - 1, int(cfg.depth_device_preset)))
+        self.device_combo.setCurrentIndex(dev_idx)
+        self.strength_slider.setValue(max(0, min(100, int(cfg.depth_shift_slider))))
+        self.convergence_slider.setValue(max(0, min(100, int(round(cfg.depth_convergence * 100)))))
+        for i in range(self.sbs_mode_combo.count()):
+            if self.sbs_mode_combo.itemData(i) == cfg.depth_sbs_mode:
+                self.sbs_mode_combo.setCurrentIndex(i)
+                break
+        if cfg.depth_output_dir:
+            self.output_dir_edit.setText(cfg.depth_output_dir)
+        self._update_strength_label()
+        self._update_convergence_label()
+
+    def _save_preferences(self) -> None:
+        cfg = self.config_manager.config
+        idx = self.preset_combo.currentIndex()
+        cfg.depth_quality_preset = QUALITY_PRESETS[idx]["id"] if 0 <= idx < len(QUALITY_PRESETS) else "balanced"
+        cfg.depth_device_preset = self.device_combo.currentIndex()
+        cfg.depth_shift_slider = self.strength_slider.value()
+        cfg.depth_convergence = self._current_convergence()
+        cfg.depth_sbs_mode = self._current_sbs_mode()
+        cfg.depth_output_dir = self.output_dir_edit.text().strip()
+        self.config_manager.save()
+
+    def _toggle_advanced(self) -> None:
+        visible = not self.adv_panel.isVisible()
+        self.adv_panel.setVisible(visible)
+        self.adv_toggle_btn.setText("收起高级管线自定义" if visible else "展开高级管线自定义")
+        self.adv_toggle_btn.setIcon(FluentIcon.UP if visible else FluentIcon.DOWN)
+
+    def _apply_quality_preset(self, index: int) -> None:
+        if not (0 <= index < len(QUALITY_PRESETS)):
+            return
+        self._applying_preset = True
+        try:
+            preset = QUALITY_PRESETS[index]
+            if self.preset_combo.currentIndex() != index:
+                self.preset_combo.setCurrentIndex(index)
+            self.preset_desc_label.setText(preset["desc"])
+
+            target_engine = preset["stereo_engine"]
+            for idx, (_, code) in enumerate(STEREO_ENGINE_OPTIONS):
+                if code == target_engine:
+                    self.stereo_engine_combo.setCurrentIndex(idx)
+                    break
+
+            self.ema_switch.setChecked(bool(preset["ema_normalize"]))
+            self.temporal_slider.setValue(int(round(preset["temporal_smooth"] * 100)))
+            self.dilation_spin.setValue(int(preset["edge_dilation"]))
+            self.occlusion_switch.setChecked(bool(preset["occlusion_heal"]))
+            self._update_temporal_label()
+        finally:
+            self._applying_preset = False
+
     def _current_shift_strength(self) -> float:
         ratio = self.strength_slider.value() / 100.0
         return round(self.min_strength + ratio * (self.max_strength - self.min_strength), 3)
+
+    def _current_convergence(self) -> float:
+        return round(self.convergence_slider.value() / 100.0, 2)
+
+    def _current_stereo_engine(self) -> str:
+        idx = self.stereo_engine_combo.currentIndex()
+        if 0 <= idx < len(STEREO_ENGINE_OPTIONS):
+            return STEREO_ENGINE_OPTIONS[idx][1]
+        return STEREO_ENGINE_GPU_GRID
+
+    def _current_sbs_mode(self) -> str:
+        return self.sbs_mode_combo.currentData() or "full"
 
     def _on_device_changed(self, index: int) -> None:
         if 0 <= index < len(DEVICE_PRESETS):
@@ -261,21 +524,60 @@ class DepthView(ScrollArea):
     def _update_strength_label(self) -> None:
         self.strength_value_label.setText(f"{self._current_shift_strength():.3f}")
 
+    def _update_convergence_label(self) -> None:
+        val = self._current_convergence()
+        if val < 0.35:
+            tag = "偏入屏"
+        elif val > 0.65:
+            tag = "偏出屏"
+        else:
+            tag = "均衡"
+        self.convergence_value_label.setText(f"{val:.2f} ({tag})")
+
+    def _update_temporal_label(self) -> None:
+        self.temporal_value_label.setText(f"{self.temporal_slider.value() / 100.0:.2f}")
+
     def refresh_models(self) -> None:
         models_dir = self.config_manager.config.models_dir
         models = scan_local_models(models_dir)
+        stereo_models = scan_stereo_models(models_dir)
+        self._model_names = list(models)
         self.model_combo.clear()
         if models:
             for m in models:
-                self.model_combo.addItem(m)
-            self.log_emitted.emit(f"[深度图版] 在 {models_dir} 发现 {len(models)} 个模型: {', '.join(models)}")
+                fam = detect_model_family(m)
+                badge = FAMILY_BADGE.get(fam, "模型")
+                self.model_combo.addItem(f"[{badge}] {m}")
+            self.log_emitted.emit(f"[深度图版] 在 {models_dir} 发现 {len(models)} 个深度模型: {', '.join(models)}")
         else:
             self.model_combo.addItem(NO_MODEL_PLACEHOLDER)
+
+        if stereo_models:
+            names = ", ".join(os.path.basename(p) for p in stereo_models)
+            self.stereo_model_hint.setText(f"已检测到神经立体模型: {names}")
+        else:
+            self.stereo_model_hint.setText("未放置 models/stereo/*.pt 时自动使用 GPU 高质量重映射")
+
+    def _selected_model_name(self) -> str:
+        idx = self.model_combo.currentIndex()
+        if 0 <= idx < len(self._model_names):
+            return self._model_names[idx]
+        return ""
 
     def _open_models_dir(self) -> None:
         models_dir = self.config_manager.config.models_dir
         os.makedirs(models_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(models_dir))
+
+    def _select_output_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择输出目录")
+        if folder:
+            self.output_dir_edit.setText(folder)
+
+    def _open_last_output_dir(self) -> None:
+        target = self._last_output_dir or self.output_dir_edit.text().strip()
+        if target and os.path.isdir(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     def _select_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -291,13 +593,85 @@ class DepthView(ScrollArea):
             svc = FFmpegService(ffmpeg_path, self.config_manager.config.ffprobe_path)
             info = svc.probe_video(path)
             if info:
+                self._video_duration = info.duration
                 detected_fps = max(1, min(120, int(round(info.fps))))
                 self.fps_spin.setValue(detected_fps)
                 self.video_meta_label.setText(
                     f"已探测: {info.width}×{info.height} · {info.fps:.2f} fps · {info.duration:.1f}s"
                 )
                 return
+        self._video_duration = 0.0
         self.video_meta_label.setText("未探测到视频元信息，可手动设置帧率")
+
+    def _open_model_downloader(self) -> None:
+        from bare3d.ui.widgets.model_download_dialog import ModelDownloadDialog
+
+        models_dir = self.config_manager.config.models_dir
+        os.makedirs(models_dir, exist_ok=True)
+        dlg = ModelDownloadDialog(models_dir, self.window())
+        dlg.exec()
+        if dlg.downloaded_any:
+            self.refresh_models()
+            self.log_emitted.emit(f"[深度图版] 已下载新深度模型至 {models_dir}")
+
+    def _open_stereo_models_dir(self) -> None:
+        stereo_dir = os.path.join(self.config_manager.config.models_dir, "stereo")
+        os.makedirs(stereo_dir, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(stereo_dir))
+
+    def _ensure_ai_runtime_ready(self) -> bool:
+        from bare3d.core.ai_env_manager import check_ai_runtime_status
+        from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
+
+        status = check_ai_runtime_status()
+        if status.is_ready:
+            return True
+        dlg = AIRuntimeSetupDialog(status, self.window())
+        dlg.exec()
+        if dlg.install_succeeded:
+            self.refresh_models()
+            return True
+        return False
+
+    def _open_preview(self) -> None:
+        if self.is_running():
+            InfoBar.warning("任务运行中", "请先等待当前转换完成或取消后再预览", parent=self, position=InfoBarPosition.TOP)
+            return
+        if not self._ensure_ai_runtime_ready():
+            return
+        cfg = self.config_manager.config
+        if not cfg.ffmpeg_path or not os.path.exists(cfg.ffmpeg_path):
+            InfoBar.warning("未配置 FFmpeg", "请先前往「系统设置」配置 ffmpeg.exe 路径", parent=self, position=InfoBarPosition.TOP)
+            return
+        input_video = self.video_path_edit.text().strip()
+        if not input_video or not os.path.exists(input_video):
+            InfoBar.warning("未选择视频", "请先选择有效的输入视频文件", parent=self, position=InfoBarPosition.TOP)
+            return
+        model_type = self._selected_model_name()
+        if not model_type:
+            InfoBar.warning("缺少深度模型", "请先将深度模型权重放入模型目录", parent=self, position=InfoBarPosition.TOP)
+            return
+
+        self._save_preferences()
+        dlg = StereoPreviewDialog(
+            preview_kwargs={
+                "ffmpeg_path": cfg.ffmpeg_path,
+                "input_video": input_video,
+                "models_dir": cfg.models_dir,
+                "model_type": model_type,
+                "depth_accel": cfg.depth_hw_accel,
+                "stereo_accel": cfg.stereo_hw_accel,
+                "stereo_engine": self._current_stereo_engine(),
+                "shift_strength": self._current_shift_strength(),
+                "convergence": self._current_convergence(),
+                "edge_dilation": self.dilation_spin.value(),
+                "occlusion_heal": self.occlusion_switch.isChecked(),
+                "sbs_mode": self._current_sbs_mode(),
+            },
+            duration_sec=self._video_duration,
+            parent=self.window(),
+        )
+        dlg.exec()
 
     def is_running(self) -> bool:
         return self.worker is not None and self.worker.isRunning()
@@ -305,12 +679,16 @@ class DepthView(ScrollArea):
     def stop_if_running(self) -> None:
         if self.is_running() and self.worker is not None:
             self.worker.stop()
-            self.worker.wait()
+            self.worker.wait(3000)
 
     def _start_task(self) -> None:
+        if not self._ensure_ai_runtime_ready():
+            return
         cfg = self.config_manager.config
         if not cfg.ffmpeg_path or not os.path.exists(cfg.ffmpeg_path):
-            InfoBar.warning("未配置 FFmpeg", "请先前往「系统设置」配置 ffmpeg.exe 路径", parent=self, position=InfoBarPosition.TOP)
+            InfoBar.warning(
+                "未配置 FFmpeg", "请先前往「系统设置」配置 ffmpeg.exe 路径", parent=self, position=InfoBarPosition.TOP
+            )
             return
 
         input_video = self.video_path_edit.text().strip()
@@ -318,10 +696,19 @@ class DepthView(ScrollArea):
             InfoBar.warning("未选择视频", "请先选择有效的输入视频文件", parent=self, position=InfoBarPosition.TOP)
             return
 
-        model_type = self.model_combo.currentText()
-        if not model_type or model_type == NO_MODEL_PLACEHOLDER:
-            InfoBar.warning("缺少深度模型", "请先将 MiDaS 或 Depth-Anything 权重文件 (.pt/.pth) 放入模型目录", parent=self, position=InfoBarPosition.TOP)
+        model_type = self._selected_model_name()
+        if not model_type:
+            InfoBar.warning(
+                "缺少深度模型",
+                "请先将 MiDaS / Depth-Anything-V2 / VDA 权重文件 (.pt/.pth) 放入模型目录",
+                parent=self,
+                position=InfoBarPosition.TOP,
+            )
             return
+
+        self._save_preferences()
+        preset_idx = self.preset_combo.currentIndex()
+        preset_id = QUALITY_PRESETS[preset_idx]["id"] if 0 <= preset_idx < len(QUALITY_PRESETS) else "balanced"
 
         pipeline_cfg = DepthPipelineConfig(
             ffmpeg_path=cfg.ffmpeg_path,
@@ -338,10 +725,20 @@ class DepthView(ScrollArea):
             auto_merge=self.auto_merge_switch.isChecked(),
             black_line=self.black_line_switch.isChecked(),
             black_line_width=self.line_width_spin.value(),
-            clean_intermediate_after=self.clean_temp_switch.isChecked(),
+            clean_intermediate_after=False,
+            quality_preset=preset_id,
+            stereo_engine=self._current_stereo_engine(),
+            convergence=self._current_convergence(),
+            edge_dilation=self.dilation_spin.value(),
+            ema_normalize=self.ema_switch.isChecked(),
+            temporal_smooth=round(self.temporal_slider.value() / 100.0, 2),
+            occlusion_heal=self.occlusion_switch.isChecked(),
+            sbs_mode=self._current_sbs_mode(),
+            output_dir=self.output_dir_edit.text().strip(),
         )
 
         self.start_btn.setEnabled(False)
+        self.preview_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.stage_bar.setValue(0)
         self.overall_bar.setValue(0)
@@ -355,12 +752,13 @@ class DepthView(ScrollArea):
         self.worker.start()
 
     def _cancel_task(self) -> None:
-        if not self.is_running():
+        if not self.is_running() or self.worker is None:
             return
         box = MessageBox("确认取消", "确定要中止当前深度图 3D 转换流程吗？", self.window())
         if box.exec():
-            self.stage_label.setText("正在中止流水线...")
-            self.stop_if_running()
+            self.cancel_btn.setEnabled(False)
+            self.stage_label.setText("正在中止流水线，等待当前帧结束并释放显存...")
+            self.worker.stop()
 
     def _on_stage_progress(self, pct: int) -> None:
         self.stage_bar.setValue(pct)
@@ -372,6 +770,7 @@ class DepthView(ScrollArea):
 
     def _on_finished(self, ok: bool, message: str, outputs: Dict[str, str]) -> None:
         self.start_btn.setEnabled(True)
+        self.preview_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.stage_label.setText(message)
         if ok:
@@ -379,6 +778,11 @@ class DepthView(ScrollArea):
             if "left_video" in outputs and "right_video" in outputs:
                 self.stereo_videos_ready.emit(outputs["left_video"], outputs["right_video"])
             detail = outputs.get("merged_video") or outputs.get("left_video", "")
-            InfoBar.success("转换完成", f"{message}\n{detail}", parent=self, duration=5000, position=InfoBarPosition.TOP)
+            if detail:
+                self._last_output_dir = os.path.dirname(detail)
+                self.open_output_btn.setEnabled(True)
+            InfoBar.success(
+                "转换完成", f"{message}\n{detail}", parent=self, duration=5000, position=InfoBarPosition.TOP
+            )
         else:
             InfoBar.error("转换未完成", message, parent=self, duration=5000, position=InfoBarPosition.TOP)

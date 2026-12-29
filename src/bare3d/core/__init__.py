@@ -2,7 +2,7 @@
 
 from .crop_calculator import CropMethod, CropParams, VideoInfo, calculate_crop_params, closest_ratio_label
 from .depth_pipeline import DepthPipelineConfig, DepthPipelineWorker
-from .depth_worker import DepthMapWorker, scan_local_models
+from .depth_worker import DepthMapWorker, detect_model_family, scan_local_models
 from .ffmpeg_service import FFmpegService, VideoCropWorker, VideoMergeWorker
 from .hardware import (
     GpuDiagnosticsWorker,
@@ -12,7 +12,15 @@ from .hardware import (
     collect_gpu_diagnostics,
 )
 from .parallax_worker import ParallaxConfig, ParallaxWorker
-from .stereo_worker import StereoViewWorker
+from .stereo_worker import (
+    STEREO_ENGINE_GPU_GRID,
+    STEREO_ENGINE_NEURAL_MLBW,
+    STEREO_ENGINE_OPENCV_CPU,
+    StereoViewGenerator,
+    StereoViewWorker,
+    scan_stereo_models,
+)
+from .temporal_depth import TemporalDepthStabilizer
 
 __all__ = [
     "CropMethod",
@@ -23,6 +31,7 @@ __all__ = [
     "DepthPipelineConfig",
     "DepthPipelineWorker",
     "DepthMapWorker",
+    "detect_model_family",
     "scan_local_models",
     "FFmpegService",
     "VideoCropWorker",
@@ -34,5 +43,11 @@ __all__ = [
     "collect_gpu_diagnostics",
     "ParallaxConfig",
     "ParallaxWorker",
+    "STEREO_ENGINE_GPU_GRID",
+    "STEREO_ENGINE_NEURAL_MLBW",
+    "STEREO_ENGINE_OPENCV_CPU",
+    "StereoViewGenerator",
     "StereoViewWorker",
+    "scan_stereo_models",
+    "TemporalDepthStabilizer",
 ]

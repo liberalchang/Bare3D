@@ -188,7 +188,7 @@ class MergeView(ScrollArea):
     def stop_if_running(self) -> None:
         if self.is_running() and self.worker is not None:
             self.worker.stop()
-            self.worker.wait()
+            self.worker.wait(3000)
 
     def _start_merge(self) -> None:
         cfg = self.config_manager.config
@@ -229,12 +229,13 @@ class MergeView(ScrollArea):
         self.worker.start()
 
     def _cancel_merge(self) -> None:
-        if not self.is_running():
+        if not self.is_running() or self.worker is None:
             return
         box = MessageBox("确认取消", "确定要中止当前合并任务吗？", self.window())
         if box.exec():
+            self.cancel_btn.setEnabled(False)
             self.status_label.setText("正在取消...")
-            self.stop_if_running()
+            self.worker.stop()
 
     def _on_progress(self, pct: int) -> None:
         self.progress_bar.setValue(pct)

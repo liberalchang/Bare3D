@@ -4,20 +4,55 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import shutil
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
 
+def _is_packaged() -> bool:
+    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+
+
+def _get_app_root() -> Path:
+    if _is_packaged():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[3]
+
+
+def _get_user_data_dir() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return Path(local_app_data) / "Bare3D"
+
+
 def _default_models_dir() -> str:
-    # 优先使用项目根目录下的 models 文件夹
-    project_root = Path(__file__).resolve().parents[3]
-    models_dir = project_root / "models"
-    return str(models_dir)
+    app_models = _get_app_root() / "models"
+    if not _is_packaged():
+        return str(app_models)
+    # 打包环境：若安装目录 models/ 已有权重则优先复用；否则使用用户可写的 %LOCALAPPDATA%\Bare3D\models
+    if app_models.is_dir():
+        has_weights = any(
+            p.suffix.lower() in (".pt", ".pth") for p in app_models.iterdir() if p.is_file()
+        )
+        if has_weights:
+            return str(app_models)
+    user_models = _get_user_data_dir() / "models"
+    user_models.mkdir(parents=True, exist_ok=True)
+    return str(user_models)
 
 
 def _detect_system_ffmpeg() -> str:
+    # 1. 优先查找随包内置的 ffmpeg/bin/ffmpeg.exe
+    app_root = _get_app_root()
+    for cand in (
+        app_root / "ffmpeg" / "bin" / "ffmpeg.exe",
+        app_root / "ffmpeg" / "ffmpeg.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    # 2. 回退系统 PATH
     found = shutil.which("ffmpeg")
     return found if found else ""
 
@@ -36,10 +71,23 @@ class AppConfig:
     models_dir: str = ""
     theme_mode: str = "auto"  # auto | light | dark
     theme_color: str = "#0078D4"
+    # 深度图版常用参数持久化
+    depth_quality_preset: str = "balanced"  # fast | balanced | high_quality
+    depth_device_preset: int = 0
+    depth_shift_slider: int = 50
+    depth_convergence: float = 0.50
+    depth_sbs_mode: str = "full"  # full | half
+    depth_output_dir: str = ""
+    # 在线更新配置（GitHub Releases API + 可选镜像加速前缀）
+    update_repo: str = "liberalchang/Bare3D"
+    update_mirror_prefix: str = ""
+    auto_check_update: bool = True
 
     def ensure_defaults(self) -> None:
-        if not self.ffmpeg_path:
-            self.ffmpeg_path = _detect_system_ffmpeg()
+        if not self.ffmpeg_path or not os.path.exists(self.ffmpeg_path):
+            detected = _detect_system_ffmpeg()
+            if detected:
+                self.ffmpeg_path = detected
         if not self.models_dir:
             self.models_dir = _default_models_dir()
         max_cpu = max(1, multiprocessing.cpu_count())
@@ -59,12 +107,16 @@ class AppConfig:
 
 
 class ConfigManager:
-    """负责加载与保存用户配置到项目根目录的 `.bare3d_config.json`。"""
+    """负责加载与保存用户配置（开发模式存项目根目录，打包模式存 %LOCALAPPDATA%\\Bare3D\\config.json）。"""
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
         if config_path is None:
-            project_root = Path(__file__).resolve().parents[3]
-            config_path = project_root / ".bare3d_config.json"
+            if _is_packaged():
+                user_dir = _get_user_data_dir()
+                user_dir.mkdir(parents=True, exist_ok=True)
+                config_path = user_dir / "config.json"
+            else:
+                config_path = _get_app_root() / ".bare3d_config.json"
         self.config_path = config_path
         self.config = self.load()
 
@@ -84,6 +136,7 @@ class ConfigManager:
 
     def save(self) -> None:
         try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(
                 json.dumps(asdict(self.config), ensure_ascii=False, indent=2),
                 encoding="utf-8",

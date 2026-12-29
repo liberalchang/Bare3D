@@ -63,6 +63,7 @@ class LogView(QWidget):
 
         self.log_editor = PlainTextEdit(card)
         self.log_editor.setReadOnly(True)
+        self.log_editor.setMaximumBlockCount(3000)
         self.log_editor.setFont(QFont("Consolas", 10))
         layout.addWidget(self.log_editor, 1)
 

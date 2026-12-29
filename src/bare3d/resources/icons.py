@@ -75,8 +75,97 @@ _WATERMARK_PNG_B64 = (
 )
 
 
+def get_app_icon_path() -> str:
+    """返回内置多分辨率 Windows 图标 (.ico) 绝对路径（兼容源码与 Nuitka 打包目录）。"""
+    import os
+    import sys
+
+    local_ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bare3d.ico")
+    if os.path.isfile(local_ico):
+        return local_ico
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    for cand in (
+        os.path.join(exe_dir, "bare3d", "resources", "bare3d.ico"),
+        os.path.join(exe_dir, "bare3d.ico"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return local_ico
+
+
+_WIN_HICON_REFS: list = []
+
+
+def apply_windows_taskbar_icon(window) -> bool:
+    """通过 Win32 WM_SETICON 直接为无边框 FluentWindow 的原生 HWND 设置大/小图标（修复 Windows 11 任务栏默认图标）。"""
+    import os
+    import sys
+
+    if sys.platform != "win32":
+        return False
+
+    ico_path = get_app_icon_path()
+    if not os.path.isfile(ico_path):
+        return False
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_DEFAULTSIZE = 0x0040
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        hwnd = int(window.winId())
+        hicon_big = user32.LoadImageW(None, ico_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        if not hicon_big:
+            hicon_big = user32.LoadImageW(None, ico_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        hicon_small = user32.LoadImageW(None, ico_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if not hicon_small:
+            hicon_small = hicon_big
+
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+            _WIN_HICON_REFS.append(hicon_big)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+            _WIN_HICON_REFS.append(hicon_small)
+        return bool(hicon_big or hicon_small)
+    except Exception:
+        return False
+
+
 def get_app_icon() -> QIcon:
-    """返回应用主图标。"""
+    """返回应用主图标（优先加载多分辨率 .ico 以优化 Windows 任务栏与高分屏显示，缺失时回退 SVG）。"""
+    import os
+
+    ico_path = get_app_icon_path()
+    if os.path.isfile(ico_path):
+        icon = QIcon(ico_path)
+        if not icon.isNull():
+            return icon
     pixmap = QPixmap()
     pixmap.loadFromData(base64.b64decode(_APP_ICON_SVG_B64))
     return QIcon(pixmap)

@@ -253,7 +253,7 @@ class CropView(ScrollArea):
     def stop_if_running(self) -> None:
         if self.is_running() and self.worker is not None:
             self.worker.stop()
-            self.worker.wait()
+            self.worker.wait(3000)
 
     def _start_crop(self) -> None:
         if not self.video_info:
@@ -293,12 +293,13 @@ class CropView(ScrollArea):
         self.worker.start()
 
     def _cancel_crop(self) -> None:
-        if not self.is_running():
+        if not self.is_running() or self.worker is None:
             return
         box = MessageBox("确认取消", "确定要中止当前视频裁切吗？", self.window())
         if box.exec():
+            self.cancel_btn.setEnabled(False)
             self.status_label.setText("正在取消...")
-            self.stop_if_running()
+            self.worker.stop()
 
     def _on_progress(self, pct: int) -> None:
         self.progress_bar.setValue(pct)

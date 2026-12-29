@@ -3,34 +3,54 @@
 _inspect.py
 _test_*.py
 
-# 本地 FFmpeg 二进制目录（体积大，不纳入 Git）
+# 本地 FFmpeg 与外置 AI 运行时依赖（体积大，不纳入 Git）
 ffmpeg/
 ffmpeg-*/
+ai_deps/
+ai_mode.json
+Microsoft/
 
-# 模型权重文件（体积大，不纳入 Git）
+# 模型权重与下载临时文件（体积大，不纳入 Git，含子目录）
 models/*.pt
 models/*.pth
 models/*.onnx
 models/*.ckpt
 models/*.safetensors
+models/*.bin
+models/*.part
+models/**/*.pt
+models/**/*.pth
+models/**/*.onnx
+models/**/*.ckpt
+models/**/*.safetensors
+models/**/*.bin
+models/**/*.part
 
-# 临时视频与处理产物
+# 临时视频、日志与处理产物
 frames/
 depth/
 left_eye/
 right_eye/
 output/
+logs/
+*.log
 *.mp4
 *.avi
 *.mkv
 *.mov
 *.wmv
+*.part
+*.tmp
+*.bak
 
-# 本地配置文件（含本机 FFmpeg 路径等）
+# 本地配置与敏感环境变量（含本机路径或私有 Token）
 config.json
 .bare3d_config.json
+.env
+.env.local
+.env.*.local
 
-# Python 构建与缓存
+# Nuitka / Inno Setup / Python 构建与打包产物
 __pycache__/
 *.py[cod]
 *$py.class
@@ -38,17 +58,40 @@ __pycache__/
 .eggs/
 build/
 dist/
+build_dist/
+release_installers/
+*.dist/
+*.build/
+*.onefile-build/
+*.onefile-dist/
+*.spec
+/*.exe
+/*.bin
+installer/Output/
+
+# 测试与静态检查缓存
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
 # 虚拟环境
 .venv/
 venv/
 env/
 
-# IDE & 系统文件
+# IDE、AI 工具本地配置 & 系统文件
 .vscode/
 .idea/
+.cursor/
+.claude/
+.windsurf/
+.trae/
+*.swp
+*.swo
+*~
 .DS_Store
 Thumbs.db
+desktop.ini
+*.lnk

@@ -98,8 +98,49 @@ def _detect_host_gpus() -> List[str]:
     return gpus
 
 
+def _probe_python_ml_runtime_in_process() -> Dict[str, object]:
+    """在当前进程内直接探测 PyTorch CUDA 与 OpenCV CUDA（兼容 Nuitka 打包与外置 ai_deps）。"""
+    from .ai_env_manager import attach_external_ai_site_packages
+
+    attach_external_ai_site_packages()
+    res: Dict[str, object] = {
+        "torch_installed": False,
+        "torch_cuda": False,
+        "cuda_name": "",
+        "cv2_cuda": False,
+        "cv2_cuda_count": 0,
+    }
+    try:
+        import torch
+
+        res["torch_installed"] = True
+        if torch.cuda.is_available():
+            res["torch_cuda"] = True
+            res["cuda_name"] = f"CUDA {torch.version.cuda} · {torch.cuda.get_device_name(0)}"
+    except Exception:
+        pass
+    try:
+        import cv2
+
+        if hasattr(cv2, "cuda"):
+            cnt = int(cv2.cuda.getCudaEnabledDeviceCount())
+            res["cv2_cuda"] = cnt > 0
+            res["cv2_cuda_count"] = cnt
+    except Exception:
+        pass
+    return res
+
+
 def _probe_python_ml_runtime() -> Dict[str, object]:
-    """在独立子进程中探测 PyTorch CUDA 与 OpenCV CUDA，避免在主进程 QThread 中因 GIL/DLL 锁死导致界面卡死。"""
+    """探测 PyTorch CUDA 与 OpenCV CUDA。
+
+    - 打包环境（Nuitka / PyInstaller）：`sys.executable` 为 Bare3D.exe，不支持 `-c`，必须进程内探测（挂载 ai_deps 后）。
+    - 源码开发环境：优先独立子进程探测；若未发现 torch 则补充进程内探测（覆盖外置 ai_deps）。
+    """
+    is_packaged = bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+    if is_packaged:
+        return _probe_python_ml_runtime_in_process()
+
     probe_code = (
         "import json\n"
         "res = {'torch_installed': False, 'torch_cuda': False, 'cuda_name': '', 'cv2_cuda': False, 'cv2_cuda_count': 0}\n"
@@ -119,7 +160,7 @@ def _probe_python_ml_runtime() -> Dict[str, object]:
         "        res['cv2_cuda_count'] = cnt\n"
         "except Exception:\n"
         "    pass\n"
-        "print(json.dumps(res, ensure_ascii=False))\n"
+        "print(json.dumps(res, ensure_ascii=True))\n"
     )
     res = _safe_run([sys.executable, "-c", probe_code], timeout=15.0)
     if res and res.returncode == 0:
@@ -127,16 +168,12 @@ def _probe_python_ml_runtime() -> Dict[str, object]:
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
                 try:
-                    return json.loads(line)
+                    parsed = json.loads(line)
+                    if parsed.get("torch_installed"):
+                        return parsed
                 except json.JSONDecodeError:
                     pass
-    return {
-        "torch_installed": False,
-        "torch_cuda": False,
-        "cuda_name": "",
-        "cv2_cuda": False,
-        "cv2_cuda_count": 0,
-    }
+    return _probe_python_ml_runtime_in_process()
 
 
 def compute_optimal_profile(report: HardwareReport) -> OptimalHardwareProfile:
@@ -171,8 +208,8 @@ def compute_optimal_profile(report: HardwareReport) -> OptimalHardwareProfile:
     # 3. 深度图 AI 推理设备
     depth_hw = "cuda" if report.torch_cuda_available else "cpu"
 
-    # 4. 立体视图生成加速与线程数
-    if report.opencv_cuda_available:
+    # 4. 立体视图生成加速与线程数（已迁至 PyTorch GPU grid_sample，优先识别 PyTorch CUDA）
+    if report.torch_cuda_available or report.opencv_cuda_available:
         stereo_hw = "cuda"
         stereo_parallel = False
     else:
