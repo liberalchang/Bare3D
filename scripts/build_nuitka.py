@@ -1,18 +1,21 @@
 """Bare3D 双轨打包脚本（Nuitka 核心编译 + Inno Setup 6 安装包生成）。
 
 支持两种构建模式：
-1. --mode lite（基础轻量版，约 100 MB）：
-   - Nuitka 仅编译 bare3d 核心与 Qt/OpenCV/NumPy，排除 PyTorch 极大缩短编译时间（2-4 分钟）
-   - 写入 ai_mode.json="lite"，用户首次启动后自动检测显卡驱动并通过国内镜像源安装匹配版 PyTorch
+1. --mode lite（基础轻量版）：
+   - Nuitka 仅编译 bare3d 核心与 Qt/OpenCV/NumPy，排除重型 PyTorch 包
+   - 保留完整 stdlib（含 unittest/asyncio/xml.etree/ctypes.util/logging/cProfile/profile 等）
+     与完整 PIL 子模块，确保后续外置 ai_deps 中的 torch/torchvision/timm 等可被正常导入
+   - 写入 ai_mode.json="lite"，用户首次启动先本地校验，仅在缺失或损坏时安全暂存安装
 2. --mode full（离线全量版，约 2.6-3.2 GB）：
    - Nuitka 同样只编译核心代码（避免编译 PyTorch 耗时半小时）
-   - 自动将当前环境的 torch/timm/einops/easydict 等依赖拷贝至输出目录 ai_deps/（启动自动挂载）
+   - 自动将当前环境的 torch/torchvision/timm/einops/easydict 及运行时辅助依赖拷贝至输出目录 ai_deps/
    - Inno Setup 6 自动开启 DiskSpanning 分卷打包（突破 2 GB 单文件上限）
 
 用法示例：
     python scripts/build_nuitka.py --mode lite
     python scripts/build_nuitka.py --mode full
     python scripts/build_nuitka.py --mode lite --skip-iscc
+    python scripts/build_nuitka.py --mode lite --ffmpeg-dir D:\\libercode\\Bare3D\\ffmpeg-6.1.1-full_build\\bin
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ INSTALLER_ISS = PROJECT_ROOT / "installer" / "bare3d.iss"
 INSTALLER_OUT = PROJECT_ROOT / "release_installers"
 
 # Nuitka 排除编译的重型 AI 包（lite 模式不打包，full 模式以原生目录拷贝至 ai_deps/）
+# 注意：绝不能排除 unittest！torch / timm / torch._inductor 运行时强依赖 unittest。
 NUITKA_EXCLUDE_MODULES = [
     "torch",
     "torchvision",
@@ -47,10 +51,69 @@ NUITKA_EXCLUDE_MODULES = [
     "scipy",
     "matplotlib",
     "pytest",
+    "tkinter",
+]
+
+# 外置 ai_deps（torch/torchvision/timm/einops/easydict/huggingface_hub/safetensors/yaml 及深度推理源码）
+# 在打包后的 Lite/Full EXE 中运行所需的完整标准库与内置 PIL 包（必须随主程序编译打包）
+NUITKA_INCLUDE_PACKAGES = [
+    "PIL",
     "unittest",
+    "asyncio",
+    "xml",
+    "logging",
+    "ctypes",
+    "concurrent",
+    "email",
+    "html",
+    "http",
+    "multiprocessing",
+    "urllib",
+]
+
+NUITKA_INCLUDE_MODULES = [
+    "_asyncio",
+    "_overlapped",
+    "_elementtree",
+    "cProfile",
+    "profile",
+    "pstats",
+    "ctypes.util",
+    "ctypes.wintypes",
+    "xml.etree.ElementTree",
+    "xml.etree.ElementPath",
+    "calendar",
+    "colorsys",
+    "configparser",
+    "csv",
+    "decimal",
+    "difflib",
+    "dis",
+    "fractions",
+    "getpass",
+    "gettext",
+    "gzip",
+    "hmac",
+    "ipaddress",
+    "mimetypes",
+    "modulefinder",
+    "nturl2path",
+    "numbers",
+    "pickletools",
+    "pprint",
+    "quopri",
+    "runpy",
+    "secrets",
+    "shlex",
+    "statistics",
+    "tarfile",
+    "timeit",
+    "uuid",
+    "zipfile",
 ]
 
 # full 离线版需从当前 site-packages 复制到 ai_deps/ 的顶层包（按需存在即拷贝）
+# 不包含已由 Nuitka 内置编译的 numpy / cv2 / PySide6 / qfluentwidgets / PIL
 FULL_MODE_SITE_PACKAGES = [
     "torch",
     "torchgen",
@@ -61,6 +124,7 @@ FULL_MODE_SITE_PACKAGES = [
     "easydict",
     "safetensors",
     "huggingface_hub",
+    "hf_xet",
     "filelock",
     "fsspec",
     "jinja2",
@@ -68,11 +132,21 @@ FULL_MODE_SITE_PACKAGES = [
     "mpmath",
     "networkx",
     "sympy",
+    "setuptools",
     "typing_extensions",
     "packaging",
     "yaml",
-    "PIL",
     "tqdm",
+    "click",
+    "colorama",
+    "anyio",
+    "h11",
+    "httpcore",
+    "httpcore2",
+    "httpx",
+    "httpx2",
+    "sniffio",
+    "truststore",
     "requests",
     "urllib3",
     "certifi",
@@ -114,7 +188,14 @@ def find_iscc() -> Optional[str]:
     return None
 
 
-def find_ffmpeg_bin_dir() -> Optional[Path]:
+def find_ffmpeg_bin_dir(explicit_dir: Optional[str] = None) -> Optional[Path]:
+    if explicit_dir:
+        cand = Path(explicit_dir)
+        if (cand / "ffmpeg.exe").is_file():
+            return cand
+        if (cand / "bin" / "ffmpeg.exe").is_file():
+            return cand / "bin"
+        return None
     for item in PROJECT_ROOT.iterdir():
         if item.is_dir() and item.name.lower().startswith("ffmpeg"):
             bin_dir = item / "bin"
@@ -159,26 +240,19 @@ def copy_full_ai_deps(python_exe: str, dist_dir: Path) -> None:
         elif pkg_py.is_file():
             shutil.copy2(pkg_py, ai_deps_dir / pkg_py.name)
             copied += 1
-        # 同步拷贝 dist-info 元数据以便 importlib.metadata 正常识别版本
-        for meta in site_dir.glob(f"{pkg}-*.dist-info"):
-            if meta.is_dir():
+        # 同步拷贝 dist-info 元数据以便 importlib.metadata 与 RECORD 校验正常识别
+        norm_prefix = pkg.replace("-", "_")
+        for meta in site_dir.glob("*.dist-info"):
+            if not meta.is_dir():
+                continue
+            dist_name = meta.name[:-10].split("-", 1)[0].replace("-", "_").lower()
+            if dist_name == norm_prefix.lower() or (pkg == "yaml" and dist_name == "pyyaml"):
                 copy_tree_clean(meta, ai_deps_dir / meta.name)
 
     print(f"[Full 模式] 已拷贝 {copied} 个 AI 依赖包至 ai_deps/")
 
 
-def run_nuitka_build(python_exe: str, mode: str, clean: bool) -> Path:
-    if importlib.util.find_spec("nuitka") is None:
-        raise RuntimeError(
-            "当前 Python 环境未安装 nuitka，请先执行：\n"
-            f"  {python_exe} -m pip install nuitka ordered-set zstandard -i https://mirrors.aliyun.com/pypi/simple/"
-        )
-
-    out_dir = BUILD_ROOT / f"Bare3D-{mode}"
-    if clean and out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+def build_nuitka_command(python_exe: str, out_dir: Path) -> List[str]:
     cmd: List[str] = [
         python_exe,
         "-m",
@@ -198,15 +272,37 @@ def run_nuitka_build(python_exe: str, mode: str, clean: bool) -> Path:
         cmd.append(f"--windows-icon-from-ico={APP_ICON_ICO}")
         cmd.append(f"--include-data-files={APP_ICON_ICO}=bare3d/resources/bare3d.ico")
 
+    for pkg in NUITKA_INCLUDE_PACKAGES:
+        cmd.append(f"--include-package={pkg}")
+
+    for mod in NUITKA_INCLUDE_MODULES:
+        cmd.append(f"--include-module={mod}")
+
     for mod in NUITKA_EXCLUDE_MODULES:
         cmd.append(f"--nofollow-import-to={mod}")
 
+    cmd.append(str(PROJECT_ROOT / "run.py"))
+    return cmd
+
+
+def run_nuitka_build(python_exe: str, mode: str, clean: bool, build_root: Optional[Path] = None) -> Path:
+    if importlib.util.find_spec("nuitka") is None:
+        raise RuntimeError(
+            "当前 Python 环境未安装 nuitka，请先执行：\n"
+            f"  {python_exe} -m pip install nuitka ordered-set zstandard -i https://mirrors.aliyun.com/pypi/simple/"
+        )
+
+    effective_root = build_root or BUILD_ROOT
+    out_dir = effective_root / f"Bare3D-{mode}"
+    if clean and out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = build_nuitka_command(python_exe, out_dir)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC_DIR) + os.pathsep + env.get("PYTHONPATH", "")
 
-    cmd.append(str(PROJECT_ROOT / "run.py"))
-
-    print(f"[Nuitka] 开始构建 ({mode} 模式，仅编译核心代码以加速构建)...")
+    print(f"[Nuitka] 开始构建 ({mode} 模式，含外置 AI 依赖所需 stdlib 与完整 PIL)...")
     print(" ".join(cmd))
     subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=env, check=True)
 
@@ -221,10 +317,33 @@ def assemble_runtime_assets(
     python_exe: str,
     mode: str,
     include_ffmpeg: bool,
+    ffmpeg_dir: Optional[str] = None,
 ) -> None:
-    # 1. 写入构建模式标记，供软件启动时识别 lite / full
+    # 1. 写入构建模式标记，供软件启动时识别 lite / full 与 Python ABI
+    py_abi = f"py{sys.version_info.major}{sys.version_info.minor}"
+    try:
+        res = subprocess.run(
+            [python_exe, "-c", "import sys; print(f'py{sys.version_info.major}{sys.version_info.minor}')"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if res.stdout.strip():
+            py_abi = res.stdout.strip().splitlines()[-1]
+    except Exception:
+        pass
     marker = dist_dir / "ai_mode.json"
-    marker.write_text(json.dumps({"mode": mode}, ensure_ascii=False, indent=2), encoding="utf-8")
+    marker.write_text(
+        json.dumps(
+            {
+                "mode": mode,
+                "python_abi": py_abi,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     # 2. 拷贝深度推理源码包（video_depth_anything / depth_anything_v2 / midas）
     for folder_name in INFERENCE_SOURCE_DIRS:
@@ -244,7 +363,7 @@ def assemble_runtime_assets(
 
     # 4. 拷贝 FFmpeg（确保视差/裁剪/合并开箱即用）
     if include_ffmpeg:
-        ff_bin = find_ffmpeg_bin_dir()
+        ff_bin = find_ffmpeg_bin_dir(ffmpeg_dir)
         if ff_bin is not None:
             dst_ff = dist_dir / "ffmpeg" / "bin"
             dst_ff.mkdir(parents=True, exist_ok=True)
@@ -254,14 +373,19 @@ def assemble_runtime_assets(
                     shutil.copy2(src_exe, dst_ff / exe_name)
             print(f"[资源] 已内置 FFmpeg: {dst_ff}")
         else:
-            print("[提示] 未在项目根目录找到 ffmpeg-*/bin/ffmpeg.exe，跳过内置 FFmpeg")
+            print("[提示] 未找到 ffmpeg-*/bin/ffmpeg.exe，跳过内置 FFmpeg")
 
     # 5. full 离线版额外拷贝 AI 运行时依赖至 ai_deps/
     if mode == "full":
         copy_full_ai_deps(python_exe, dist_dir)
 
 
-def run_inno_setup(dist_dir: Path, mode: str, version: str) -> Optional[Path]:
+def run_inno_setup(
+    dist_dir: Path,
+    mode: str,
+    version: str,
+    installer_out: Optional[Path] = None,
+) -> Optional[Path]:
     if not INSTALLER_ISS.is_file():
         raise FileNotFoundError(f"未找到 Inno Setup 脚本: {INSTALLER_ISS}")
 
@@ -274,13 +398,14 @@ def run_inno_setup(dist_dir: Path, mode: str, version: str) -> Optional[Path]:
         )
         return None
 
-    INSTALLER_OUT.mkdir(parents=True, exist_ok=True)
+    out_dir = installer_out or INSTALLER_OUT
+    out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         iscc,
         f"/DBuildMode={mode}",
         f"/DAppVersion={version}",
-        f"/DSourceDir={dist_dir}",
-        f"/DOutputDir={INSTALLER_OUT}",
+        f"/DSourceDir={dist_dir.resolve()}",
+        f"/DOutputDir={out_dir.resolve()}",
     ]
     if APP_ICON_ICO.is_file():
         cmd.append(f"/DAppIconPath={APP_ICON_ICO}")
@@ -288,7 +413,7 @@ def run_inno_setup(dist_dir: Path, mode: str, version: str) -> Optional[Path]:
     print(f"[Inno Setup 6] 正在打包安装程序 ({mode} 模式)...")
     print(" ".join(cmd))
     subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=True)
-    return INSTALLER_OUT
+    return out_dir
 
 
 def main() -> int:
@@ -301,6 +426,9 @@ def main() -> int:
     )
     parser.add_argument("--python-exe", default=sys.executable, help="用于构建的 Python 解释器路径")
     parser.add_argument("--no-ffmpeg", action="store_true", help="不内置 ffmpeg.exe 与 ffprobe.exe")
+    parser.add_argument("--ffmpeg-dir", default="", help="显式指定 ffmpeg bin 目录（只读拷贝）")
+    parser.add_argument("--output-dir", default="", help="自定义 Nuitka 构建输出根目录")
+    parser.add_argument("--installer-out", default="", help="自定义 Inno Setup 安装包输出目录")
     parser.add_argument("--skip-iscc", action="store_true", help="仅生成 Nuitka 便携目录，不调用 Inno Setup 6")
     parser.add_argument("--clean", action="store_true", help="构建前清空旧的构建目录")
     args = parser.parse_args()
@@ -308,16 +436,20 @@ def main() -> int:
     version = read_app_version()
     print(f"=== Bare3D v{version} 构建启动 | 模式: {args.mode} ===")
 
-    dist_dir = run_nuitka_build(args.python_exe, args.mode, args.clean)
+    build_root = Path(args.output_dir).resolve() if args.output_dir else None
+    installer_out = Path(args.installer_out).resolve() if args.installer_out else None
+
+    dist_dir = run_nuitka_build(args.python_exe, args.mode, args.clean, build_root=build_root)
     assemble_runtime_assets(
         dist_dir=dist_dir,
         python_exe=args.python_exe,
         mode=args.mode,
         include_ffmpeg=not args.no_ffmpeg,
+        ffmpeg_dir=args.ffmpeg_dir or None,
     )
 
     if not args.skip_iscc:
-        out = run_inno_setup(dist_dir, args.mode, version)
+        out = run_inno_setup(dist_dir, args.mode, version, installer_out=installer_out)
         if out is not None:
             print(f"\n[完成] Inno Setup 6 安装包已输出至: {out}")
     else:

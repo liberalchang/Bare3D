@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bare3d"
-version = "2.0.0"
+version = "2.0.1"
 description = "统一裸眼 3D 视频制作桌面工具（融合时间视差版与 AI 深度图版），基于 PySide6-Fluent-Widgets-Liber 构建"
 readme = "README.md"
 requires-python = ">=3.10"

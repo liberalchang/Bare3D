@@ -100,7 +100,7 @@ def _detect_host_gpus() -> List[str]:
 
 def _probe_python_ml_runtime_in_process() -> Dict[str, object]:
     """在当前进程内直接探测 PyTorch CUDA 与 OpenCV CUDA（兼容 Nuitka 打包与外置 ai_deps）。"""
-    from .ai_env_manager import attach_external_ai_site_packages
+    from .ai_env_manager import TORCH_IMPORT_LOCK, _is_external_torch_intact, attach_external_ai_site_packages
 
     attach_external_ai_site_packages()
     res: Dict[str, object] = {
@@ -111,12 +111,14 @@ def _probe_python_ml_runtime_in_process() -> Dict[str, object]:
         "cv2_cuda_count": 0,
     }
     try:
-        import torch
+        if _is_external_torch_intact():
+            with TORCH_IMPORT_LOCK:
+                import torch
 
-        res["torch_installed"] = True
-        if torch.cuda.is_available():
-            res["torch_cuda"] = True
-            res["cuda_name"] = f"CUDA {torch.version.cuda} · {torch.cuda.get_device_name(0)}"
+                res["torch_installed"] = True
+                if torch.cuda.is_available():
+                    res["torch_cuda"] = True
+                    res["cuda_name"] = f"CUDA {torch.version.cuda} · {torch.cuda.get_device_name(0)}"
     except Exception:
         pass
     try:

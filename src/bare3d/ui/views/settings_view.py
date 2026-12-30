@@ -589,6 +589,7 @@ class SettingsView(ScrollArea):
     def trigger_hardware_scan(self, auto_apply: bool = False) -> None:
         if self.hw_worker is not None and self.hw_worker.isRunning():
             return
+        self._hw_auto_apply = auto_apply
         self.scanHwCard.button.setEnabled(False)
         self.optimizeHwCard.button.setEnabled(False)
         self.optimizeHwCard.setContent(
@@ -602,11 +603,12 @@ class SettingsView(ScrollArea):
             auto_apply=auto_apply,
             parent=self,
         )
-        self.hw_worker.log_message.connect(self.log_emitted.emit)
-        self.hw_worker.report_ready.connect(
-            lambda report, apply_flag=auto_apply: self._on_hardware_report(report, apply_flag)
-        )
+        self.hw_worker.log_message.connect(self.log_emitted, Qt.ConnectionType.QueuedConnection)
+        self.hw_worker.report_ready.connect(self._on_hardware_report_queued, Qt.ConnectionType.QueuedConnection)
         self.hw_worker.start()
+
+    def _on_hardware_report_queued(self, report: HardwareReport) -> None:
+        self._on_hardware_report(report, getattr(self, "_hw_auto_apply", False))
 
     def _set_combo_by_data(self, combo: ComboBox, value: str) -> None:
         idx = combo.findData(value)
@@ -723,6 +725,7 @@ class SettingsView(ScrollArea):
     def trigger_update_check(self, silent: bool = False) -> None:
         if self.update_worker is not None and self.update_worker.isRunning():
             return
+        self._update_silent = silent
         cfg = self.config_manager.config
         repo = cfg.update_repo.strip() or DEFAULT_GITHUB_REPO
         if not silent:
@@ -731,10 +734,11 @@ class SettingsView(ScrollArea):
             self.checkUpdateCard.setContent(f"正在查询 {repo} 的最新发布版本...")
 
         self.update_worker = UpdateCheckWorker(repo=repo, silent=silent, parent=self)
-        self.update_worker.check_finished.connect(
-            lambda has_upd, info, msg, is_silent=silent: self._on_update_checked(has_upd, info, msg, is_silent)
-        )
+        self.update_worker.check_finished.connect(self._on_update_checked_queued, Qt.ConnectionType.QueuedConnection)
         self.update_worker.start()
+
+    def _on_update_checked_queued(self, has_update: bool, release_info, message: str) -> None:
+        self._on_update_checked(has_update, release_info, message, getattr(self, "_update_silent", False))
 
     def _on_update_checked(self, has_update: bool, release_info, message: str, silent: bool) -> None:
         self.checkUpdateCard.button.setEnabled(True)
