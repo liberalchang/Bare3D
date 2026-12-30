@@ -628,6 +628,16 @@ class DepthView(ScrollArea):
             return True
         dlg = AIRuntimeSetupDialog(status, self.window())
         dlg.exec()
+        if dlg.install_succeeded and dlg.requires_restart:
+            InfoBar.warning(
+                "需要重启生效",
+                "新 AI 深度推理环境已安装并验证通过，请重启 Bare3D 后再开始深度推理。",
+                parent=self,
+                duration=5000,
+                position=InfoBarPosition.TOP,
+            )
+            self.log_emitted.emit("[深度图版] 新 AI 推理环境已安装并验证通过，请重启 Bare3D 后生效。")
+            return False
         if dlg.install_succeeded:
             self.refresh_models()
             return True

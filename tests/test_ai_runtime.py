@@ -296,7 +296,7 @@ class TestAIRuntimeRepair(unittest.TestCase):
         self.assertEqual(mgr.get_user_ai_deps_dir(), os.path.abspath(old_slot))
         self.assertTrue(os.path.isfile(sentinel))
         # 暂存目录已被清理
-        staging_left = [n for n in os.listdir(base_dir) if "_staging_" in n]
+        staging_left = [n for n in os.listdir(base_dir) if mgr._is_staging_dir_name(n)]
         self.assertEqual(staging_left, [])
         self.assertTrue(os.path.isfile(worker.log_file_path))
 
@@ -330,7 +330,7 @@ class TestAIRuntimeRepair(unittest.TestCase):
         self.assertFalse(results[0][0])
         self.assertEqual(worker.error_kind, "cancelled")
         self.assertEqual(mgr.get_user_ai_deps_dir(), os.path.abspath(old_slot))
-        self.assertEqual([n for n in os.listdir(base_dir) if "_staging_" in n], [])
+        self.assertEqual([n for n in os.listdir(base_dir) if mgr._is_staging_dir_name(n)], [])
 
     def test_locked_slot_switch_requires_restart_before_claiming_ready(self) -> None:
         base_dir = os.path.join(self.local_app_data, "Bare3D", "ai_deps")
@@ -353,7 +353,7 @@ class TestAIRuntimeRepair(unittest.TestCase):
             patch.object(mgr.AIRuntimeInstallerWorker, "_run_pip", return_value=(0, "ok")),
             patch("bare3d.core.ai_env_manager.find_installer_command_with_reason", return_value=("pip", [sys.executable, "-m", "pip", "install"], "", [sys.executable])),
             patch("bare3d.core.ai_env_manager.verify_staging_environment", return_value=(True, {"ok": True, "torch": "2.14.1+cu126", "torchvision": "0.29.1+cu126", "timm": "1.0.32", "cuda_available": True}, "")),
-            patch("bare3d.core.ai_env_manager._is_target_dir_locked", return_value=True),
+            patch.dict(sys.modules, {"torch": object()}),
         ):
             worker.run()
 
@@ -408,25 +408,24 @@ class TestAIRuntimeRepair(unittest.TestCase):
         os.utime(old_staging, (old_ts, old_ts))
         mgr.set_active_ai_deps_dir(active_slot)
 
-        # 模拟安装锁被当前活进程持有 -> 什么都不能删
-        lock_path = mgr._get_install_lock_file()
-        with open(lock_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"pid": os.getpid(), "timestamp": time.time()}))
+        # 模拟跨进程/同进程锁持有 -> 什么都不能删
+        lock = mgr._InstallFileLock()
+        self.assertTrue(lock.acquire())
         try:
             removed_locked = mgr.cleanup_stale_slots(active_slot)
             self.assertEqual(removed_locked, [])
             self.assertTrue(os.path.isdir(old_slot))
             self.assertTrue(os.path.isdir(old_staging))
         finally:
-            os.remove(lock_path)
+            lock.release()
 
-        # 释放锁后 -> 仅清理 old_slot 和过期 old_staging，保留 active_slot 和 recent_staging
+        # 释放锁后 -> 保守策略：仅清理过期 old_staging，绝不自动删未知旧槽位 old_slot
         removed = mgr.cleanup_stale_slots(active_slot)
         self.assertTrue(os.path.isdir(active_slot))
         self.assertTrue(os.path.isdir(recent_staging))
-        self.assertFalse(os.path.isdir(old_slot))
+        self.assertTrue(os.path.isdir(old_slot))
         self.assertFalse(os.path.isdir(old_staging))
-        self.assertEqual(len(removed), 2)
+        self.assertEqual(removed, [old_staging])
 
     def test_verify_staging_rejects_cpu_torch_when_cuda_requested(self) -> None:
         fake_res = {
@@ -439,8 +438,11 @@ class TestAIRuntimeRepair(unittest.TestCase):
             "cuda_op_ok": False,
             "error": "",
         }
-        mock_proc = unittest.mock.MagicMock(returncode=0, stdout=json.dumps(fake_res), stderr="")
-        with patch("bare3d.core.ai_env_manager.subprocess.run", return_value=mock_proc):
+        fake_proc = unittest.mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.communicate.return_value = (json.dumps(fake_res), "")
+        with patch("bare3d.core.ai_env_manager.subprocess.Popen", return_value=fake_proc):
             ok, payload, err = mgr.verify_staging_environment(
                 [self._tmp.name],
                 expected_cuda_tag="cu126",
@@ -512,6 +514,227 @@ class TestAIRuntimeRepair(unittest.TestCase):
         dlg_no_inst = AIRuntimeSetupDialog(st_no_inst, parent)
         self.assertFalse(dlg_no_inst.install_btn.isEnabled())
         dlg_no_inst.close()
+        parent.close()
+
+    def test_verify_staging_rejects_empty_dir_even_with_venv_python(self) -> None:
+        empty_dir = os.path.join(self._tmp.name, "empty_staging")
+        os.makedirs(empty_dir, exist_ok=True)
+        ok, payload, err = mgr.verify_staging_environment([empty_dir], "cpu", [sys.executable], check_record=False)
+        self.assertFalse(ok, f"Must not borrow external site-packages: {payload}")
+        self.assertTrue("导入验证失败" in err or "No module named" in err, err)
+
+    def test_verify_staging_rejects_none_python_cmd(self) -> None:
+        empty_dir = os.path.join(self._tmp.name, "no_py_staging")
+        os.makedirs(empty_dir, exist_ok=True)
+        ok, _, err = mgr.verify_staging_environment([empty_dir], "cpu", None, check_record=False)
+        self.assertFalse(ok)
+        self.assertIn("验证解释器", err)
+
+    def test_cancel_during_verify_aborts_full_and_incremental(self) -> None:
+        base_dir = os.path.join(self.local_app_data, "Bare3D", "ai_deps")
+        old_slot = os.path.join(base_dir, f"{mgr.get_python_tag()}_r5000")
+        os.makedirs(old_slot, exist_ok=True)
+        mgr.set_active_ai_deps_dir(old_slot)
+
+        # 1) full_torch: verify 中触发 stop() 后即使返回 True 也绝不得切换指针
+        st_full = mgr.AIRuntimeStatus(
+            torch_installed=False,
+            missing_packages=["torch"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=True,
+            target_dir=old_slot,
+        )
+        w_full = mgr.AIRuntimeInstallerWorker(cuda_tag="cu126", status=st_full, target_dir=old_slot)
+        res_full = []
+        w_full.finished_signal.connect(lambda ok, msg: res_full.append((ok, msg)))
+
+        def fake_verify_cancel(*args, **kwargs):
+            w_full.stop()
+            return True, {"ok": True, "torch": "2.14.1+cu126"}, ""
+
+        with (
+            patch.object(mgr.AIRuntimeInstallerWorker, "_run_pip", return_value=(0, "ok")),
+            patch("bare3d.core.ai_env_manager.find_installer_command_with_reason", return_value=("pip", [sys.executable, "-m", "pip", "install"], "", [sys.executable])),
+            patch("bare3d.core.ai_env_manager.verify_staging_environment", side_effect=fake_verify_cancel),
+        ):
+            w_full.run()
+
+        self.assertFalse(res_full[0][0])
+        self.assertEqual(w_full.error_kind, "cancelled")
+        self.assertEqual(mgr.get_user_ai_deps_dir(), os.path.abspath(old_slot))
+        self.assertEqual([n for n in os.listdir(base_dir) if mgr._is_staging_dir_name(n)], [])
+        with open(w_full.log_file_path, "r", encoding="utf-8") as f:
+            self.assertIn("cancelled", f.read())
+
+        # 2) incremental_aux: verify 中触发 stop() 后绝不得合并到活动目录
+        st_inc = mgr.AIRuntimeStatus(
+            torch_installed=True,
+            torch_version="2.14.1+cu126",
+            torchvision_installed=True,
+            torchvision_version="0.29.1+cu126",
+            missing_packages=["einops"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=False,
+            target_dir=old_slot,
+        )
+        w_inc = mgr.AIRuntimeInstallerWorker(cuda_tag="cu126", status=st_inc, target_dir=old_slot)
+        res_inc = []
+        w_inc.finished_signal.connect(lambda ok, msg: res_inc.append((ok, msg)))
+
+        def fake_pip_inc(self_w, cmd):
+            tgt = cmd[cmd.index("--target") + 1]
+            os.makedirs(os.path.join(tgt, "einops"), exist_ok=True)
+            return 0, "ok"
+
+        def fake_verify_cancel_inc(*args, **kwargs):
+            w_inc.stop()
+            return True, {"ok": True, "torch": "2.14.1+cu126"}, ""
+
+        with (
+            patch.object(mgr.AIRuntimeInstallerWorker, "_run_pip", fake_pip_inc),
+            patch("bare3d.core.ai_env_manager.find_installer_command_with_reason", return_value=("pip", [sys.executable, "-m", "pip", "install"], "", [sys.executable])),
+            patch("bare3d.core.ai_env_manager.verify_staging_environment", side_effect=fake_verify_cancel_inc),
+        ):
+            w_inc.run()
+
+        self.assertFalse(res_inc[0][0])
+        self.assertEqual(w_inc.error_kind, "cancelled")
+        self.assertFalse(os.path.exists(os.path.join(old_slot, "einops")))
+        self.assertEqual([n for n in os.listdir(base_dir) if mgr._is_staging_dir_name(n)], [])
+
+    def test_install_file_lock_cross_process_mutex(self) -> None:
+        import subprocess
+
+        lock_file = mgr._get_install_lock_file()
+        holder_code = (
+            f"import sys, time; sys.path.insert(0, {SRC_DIR!r}); "
+            "from bare3d.core import ai_env_manager as m; "
+            f"lk = m._InstallFileLock({lock_file!r}); "
+            "assert lk.acquire(); "
+            "print('LOCKED', flush=True); "
+            "sys.stdin.readline(); "
+            "lk.release()"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            self.assertEqual(line, "LOCKED")
+            other = mgr._InstallFileLock(lock_file)
+            self.assertFalse(other.acquire())
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            proc.wait(timeout=5)
+        after = mgr._InstallFileLock(lock_file)
+        self.assertTrue(after.acquire())
+        after.release()
+
+    def test_missing_aux_safetensors_is_not_ready_and_plans_incremental(self) -> None:
+        st = mgr.AIRuntimeStatus(
+            torch_installed=True,
+            torch_version="2.14.1+cu126",
+            torchvision_installed=True,
+            torchvision_version="0.29.1+cu126",
+            missing_packages=[],
+            missing_aux_packages=["safetensors"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=False,
+        )
+        self.assertFalse(st.is_ready)
+        plan = mgr.build_install_plan(st)
+        self.assertEqual(plan.mode, "incremental_aux")
+        self.assertFalse(plan.install_torch)
+        self.assertEqual(plan.aux_packages, ["safetensors"])
+
+    def test_missing_only_torchvision_reuses_healthy_torch(self) -> None:
+        st = mgr.AIRuntimeStatus(
+            torch_installed=True,
+            torch_version="2.14.1+cu126",
+            torch_cuda_tag="cu126",
+            torchvision_installed=False,
+            missing_packages=["torchvision"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=False,
+        )
+        plan = mgr.build_install_plan(st)
+        self.assertEqual(plan.mode, "incremental_aux")
+        self.assertFalse(plan.install_torch)
+        self.assertTrue(plan.install_torchvision)
+        self.assertEqual(plan.torchvision_cuda_tag, "cu126")
+
+    def test_full_mode_never_targets_bundled_ai_deps(self) -> None:
+        bundled = os.path.join(mgr.get_app_root_dir(), "ai_deps")
+        worker = mgr.AIRuntimeInstallerWorker(cuda_tag="cu126", target_dir=bundled)
+        self.assertFalse(mgr._is_under_dir(worker.target_dir, bundled))
+        self.assertTrue(mgr._is_under_dir(worker.target_dir, mgr._get_ai_deps_base_dir()))
+
+    def test_depth_view_blocks_when_requires_restart(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from bare3d.config import ConfigManager
+        from bare3d.ui.views.depth_view import DepthView
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        cfg_mgr = ConfigManager(Path(self._tmp.name) / "cfg.json")
+        view = DepthView(cfg_mgr)
+
+        fake_status = mgr.AIRuntimeStatus(
+            torch_installed=False,
+            missing_packages=["torch"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=True,
+        )
+        fake_dlg = unittest.mock.MagicMock()
+        fake_dlg.install_succeeded = True
+        fake_dlg.requires_restart = True
+        fake_dlg.exec.return_value = 1
+
+        with (
+            patch("bare3d.core.ai_env_manager.check_ai_runtime_status", return_value=fake_status),
+            patch("bare3d.ui.widgets.ai_env_dialog.AIRuntimeSetupDialog", return_value=fake_dlg),
+        ):
+            self.assertFalse(view._ensure_ai_runtime_ready())
+        view.close()
+
+    def test_dialog_defers_close_while_worker_running(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QWidget
+        from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        parent = QWidget()
+        st = mgr.AIRuntimeStatus(
+            torch_installed=False,
+            missing_packages=["torch"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=True,
+            installer_available=True,
+        )
+        dlg = AIRuntimeSetupDialog(st, parent)
+        fake_worker = unittest.mock.MagicMock()
+        fake_worker.isRunning.return_value = True
+        fake_worker.log_file_path = ""
+        dlg._worker = fake_worker
+
+        dlg.done(0)
+        fake_worker.stop.assert_called_once()
+        self.assertTrue(dlg._close_after_finish)
+        self.assertFalse(dlg.install_btn.isEnabled())
+        self.assertFalse(dlg.yesButton.isEnabled())
+        fake_worker.isRunning.return_value = False
+        dlg._on_finished(False, "cancelled")
+        self.assertFalse(dlg._close_after_finish)
         parent.close()
 
     def test_set_active_ai_deps_dir_atomic_pointer(self) -> None:

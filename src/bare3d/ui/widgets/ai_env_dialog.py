@@ -54,6 +54,8 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         self._plan = build_install_plan(status)
         self._worker: Optional[AIRuntimeInstallerWorker] = None
         self._cleaned_up = False
+        self._close_after_finish = False
+        self._pending_done_result: Optional[int] = None
         self._log_file_path: str = ""
         self.install_succeeded = False
         self.requires_restart = False
@@ -232,6 +234,21 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         if self._worker is not None and self._worker.log_file_path:
             self._log_file_path = self._worker.log_file_path
 
+        if self._close_after_finish:
+            # 后台线程已安全退出，现在才真正关闭对话框
+            if ok:
+                self.install_succeeded = True
+                self.requires_restart = bool(self._worker is not None and self._worker.needs_restart)
+            pending = self._pending_done_result
+            self._pending_done_result = None
+            self._close_after_finish = False
+            self._disconnect_worker()
+            if pending is not None:
+                super().done(pending)
+            else:
+                super().close()
+            return
+
         is_blocked = self._plan.mode == "blocked" or not self._status.installer_available
         if not ok and not is_blocked:
             self.install_btn.setText("重试安装")
@@ -240,6 +257,8 @@ class AIRuntimeSetupDialog(MessageBoxBase):
             self.mirror_combo.setEnabled(True)
         else:
             self.install_btn.setEnabled(False)
+        self.yesButton.setEnabled(True)
+        self.cancelButton.setEnabled(True)
 
         self._append_log(f"\n[{'成功' if ok else '提示'}] {message}")
         if self._log_file_path:
@@ -269,7 +288,7 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         if app is not None:
             app.quit()
 
-    def _cleanup(self) -> None:
+    def _disconnect_worker(self) -> None:
         if self._cleaned_up:
             return
         self._cleaned_up = True
@@ -284,14 +303,36 @@ class AIRuntimeSetupDialog(MessageBoxBase):
                 self._worker.finished_signal.disconnect(self._on_finished)
             except (TypeError, RuntimeError):
                 pass
-            if self._worker.isRunning():
-                self._worker.stop()
-                self._worker.wait(2500)
+
+    def _request_cancel_and_defer_close(self, done_result: Optional[int] = None) -> None:
+        self._close_after_finish = True
+        self._pending_done_result = done_result
+        self.install_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+        self.yesButton.setEnabled(False)
+        self.cancelButton.setEnabled(False)
+        self._append_log("正在取消安装并等待后台任务安全退出，请稍候...")
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.stop()
+
+    def _cleanup(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            # 绝不强行销毁仍在运行的 QThread；先请求停止并保持连接直至退出
+            self._worker.stop()
+            return
+        self._disconnect_worker()
 
     def done(self, r: int) -> None:
-        self._cleanup()
+        if self._worker is not None and self._worker.isRunning():
+            self._request_cancel_and_defer_close(done_result=r)
+            return
+        self._disconnect_worker()
         super().done(r)
 
     def closeEvent(self, e) -> None:
-        self._cleanup()
+        if self._worker is not None and self._worker.isRunning():
+            self._request_cancel_and_defer_close(done_result=None)
+            e.ignore()
+            return
+        self._disconnect_worker()
         super().closeEvent(e)
