@@ -51,6 +51,7 @@ MIRROR_PROFILES: Dict[str, Dict[str, str]] = {
 
 _DLL_DIR_HANDLES: List[object] = []
 _REGISTERED_DLL_DIRS: set = set()
+TORCH_IMPORT_LOCK = threading.Lock()
 
 
 @dataclass
@@ -163,8 +164,9 @@ def attach_external_ai_site_packages() -> List[str]:
     for path in candidates:
         if not path or not os.path.isdir(path):
             continue
+        # 追加到 sys.path 末尾而非插入首位，防止外置依赖遮蔽 Nuitka 内置的 PySide6 / numpy / cv2
         if path not in sys.path:
-            sys.path.insert(0, path)
+            sys.path.append(path)
         attached.append(path)
 
         # Windows Python 3.8+ 需显式注册 torch/lib 与 nvidia/*/bin 等 DLL 目录，且必须持有返回句柄防止被 GC 立刻注销
@@ -182,7 +184,7 @@ def attach_external_ai_site_packages() -> List[str]:
                     continue
                 _REGISTERED_DLL_DIRS.add(sub)
                 if sub not in cur_path:
-                    os.environ["PATH"] = sub + os.pathsep + cur_path
+                    os.environ["PATH"] = cur_path + os.pathsep + sub if cur_path else sub
                     cur_path = os.environ["PATH"]
                 if hasattr(os, "add_dll_directory"):
                     try:
@@ -252,6 +254,19 @@ def detect_build_mode() -> str:
     return "dev"
 
 
+def _is_external_torch_intact() -> bool:
+    """检查外置 ai_deps 中的 torch 关键二进制文件是否完整，避免残缺目录引发原生崩溃。"""
+    spec = importlib.util.find_spec("torch")
+    if spec is None or not spec.origin:
+        return False
+    torch_dir = os.path.dirname(spec.origin)
+    if os.name == "nt":
+        has_c_ext = any(name.startswith("_C") and name.endswith(".pyd") for name in os.listdir(torch_dir))
+        has_c10 = os.path.isfile(os.path.join(torch_dir, "lib", "c10.dll"))
+        return has_c_ext and has_c10
+    return True
+
+
 def check_ai_runtime_status() -> AIRuntimeStatus:
     """检测当前进程是否具备完整 AI 深度推理依赖。"""
     attach_external_ai_site_packages()
@@ -262,16 +277,23 @@ def check_ai_runtime_status() -> AIRuntimeStatus:
     cuda_available = False
     torch_import_error = ""
     if torch_installed:
-        try:
-            import torch
-
-            torch_version = getattr(torch, "__version__", "")
-            cuda_available = bool(torch.cuda.is_available())
-        except Exception as exc:
+        if not _is_external_torch_intact():
             torch_installed = False
-            torch_import_error = f"{type(exc).__name__}: {exc}"
+            torch_import_error = "检测到 torch 目录文件残缺（可能上次安装被中断），需要重新安装"
             if "torch" not in missing:
                 missing.insert(0, "torch")
+        else:
+            try:
+                with TORCH_IMPORT_LOCK:
+                    import torch
+
+                    torch_version = getattr(torch, "__version__", "")
+                    cuda_available = bool(torch.cuda.is_available())
+            except Exception as exc:
+                torch_installed = False
+                torch_import_error = f"{type(exc).__name__}: {exc}"
+                if "torch" not in missing:
+                    missing.insert(0, "torch")
 
     gpu_name, driver_ver = detect_nvidia_driver()
     rec_tag = recommend_cuda_tag(driver_ver)

@@ -34,9 +34,8 @@ class Bare3DMainWindow(FluentWindow):
         self._init_views()
         self._connect_signals()
 
-        # 窗口显示后在后台非阻塞执行轻量硬件探测、AI 依赖检查与静默更新检查
-        QTimer.singleShot(400, lambda: self.settings_view.trigger_hardware_scan(auto_apply=False))
-        QTimer.singleShot(850, self._check_ai_runtime_on_startup)
+        # 窗口显示后串行执行启动检测（先检查 AI 运行时再启动硬件扫描，避免并发导入 torch），并延迟静默检查更新
+        QTimer.singleShot(450, self._check_ai_runtime_on_startup)
         QTimer.singleShot(2500, self._auto_check_update_on_startup)
 
     def _init_window(self) -> None:
@@ -103,6 +102,7 @@ class Bare3DMainWindow(FluentWindow):
     def _check_ai_runtime_on_startup(self) -> None:
         status = check_ai_runtime_status()
         if status.is_ready:
+            self.settings_view.trigger_hardware_scan(auto_apply=False)
             return
         self.log_view.append_log(
             f"[环境检测] 检测到缺失 AI 深度推理依赖: {', '.join(status.missing_packages)}（推荐后端: {status.recommended_cuda_tag}）"
@@ -112,6 +112,8 @@ class Bare3DMainWindow(FluentWindow):
         if dlg.install_succeeded:
             self.settings_view.trigger_hardware_scan(auto_apply=True)
             self.depth_view.refresh_models()
+        else:
+            self.settings_view.trigger_hardware_scan(auto_apply=False)
 
     def _auto_check_update_on_startup(self) -> None:
         if self.config_manager.config.auto_check_update:

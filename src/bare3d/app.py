@@ -2,11 +2,42 @@
 
 from __future__ import annotations
 
+import faulthandler
+import os
 import sys
+import traceback
+
+_CRASH_LOG_HANDLE = None
+
+
+def _install_crash_logger() -> None:
+    """启用 faulthandler 与未捕获异常落盘，便于排查打包后的原生崩溃。"""
+    global _CRASH_LOG_HANDLE
+    try:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        log_dir = os.path.join(base, "Bare3D")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "crash.log")
+        _CRASH_LOG_HANDLE = open(log_path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+
+        def _excepthook(exc_type, exc_value, exc_tb):
+            if _CRASH_LOG_HANDLE is not None:
+                _CRASH_LOG_HANDLE.write("\n=== Unhandled Exception ===\n")
+                traceback.print_exception(exc_type, exc_value, exc_tb, file=_CRASH_LOG_HANDLE)
+                _CRASH_LOG_HANDLE.flush()
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+        sys.excepthook = _excepthook
+    except Exception:
+        pass
+
+
+_install_crash_logger()
 
 from bare3d.core.ai_env_manager import attach_external_ai_site_packages
 
-# 优先挂载外置 AI 依赖目录（full 离线版同级 ai_deps/ 或 lite 版自动安装目录）
+# 挂载外置 AI 依赖目录（追加至 sys.path 末尾，不遮蔽内置 PySide6 / numpy / cv2）
 attach_external_ai_site_packages()
 
 from PySide6.QtCore import Qt, QTimer

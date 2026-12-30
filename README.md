@@ -133,10 +133,10 @@ pip install --no-deps timm
 2. 执行 `build_nuitka.py` 生成新版安装包，保留默认命名规则 `Bare3D-<版本号>-lite-setup.exe` / `Bare3D-<版本号>-full-setup.exe`（客户端在线更新会按当前安装模式自动匹配）。
 3. 推送代码并通过 GitHub CLI（或网页端 Releases）发布：
    ```powershell
-   gh release create v2.0.0 "release_installers\Bare3D-2.0.0-lite-setup.exe" `
+   gh release create v2.0.1 "release_installers\Bare3D-2.0.1-lite-setup.exe" `
      --repo liberalchang/Bare3D `
      --target main `
-     --title "Bare3D v2.0.0" `
+     --title "Bare3D v2.0.1" `
      --notes "发布说明..."
    ```
 
