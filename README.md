@@ -124,8 +124,9 @@ pip install --no-deps timm
 | **仅 Nuitka 编译** | `.\.venv\Scripts\python.exe scripts/build_nuitka.py --mode lite --skip-iscc` | — | 仅生成绿色版目录 `build_dist/<mode>/Bare3D.dist/`，跳过 Inno Setup 打包 |
 
 打包产物输出位置：
-- **绿色版目录**：`build_dist/<mode>/Bare3D.dist/Bare3D.exe`
+- **绿色版目录**：`build_dist/Bare3D-<mode>/run.dist/Bare3D.exe`
 - **安装包文件**：`release_installers/Bare3D-<版本号>-<mode>-setup.exe`（`full` 模式同时生成分卷 `.bin` 文件）
+- **隔离构建选项**：可通过 `--ffmpeg-dir`、`--output-dir`、`--installer-out` 指定独立输出路径，避免覆盖已有发布包
 
 ### 3. 发布到 GitHub Releases（对接在线更新）
 
@@ -144,9 +145,12 @@ pip install --no-deps timm
 
 ### 1. 首次启动与 AI 深度推理环境
 
-- **轻量版首次启动**时会自动检测 AI 深度推理依赖（`torch`、`timm`、`einops`、`easydict`）：
-  - 若仅使用**视差版 3D**、**左右眼合并**或**视频裁切**，可直接点击 **「暂不安装」** 跳过。
-  - 若需使用**深度图版 3D**，弹窗会自动识别 NVIDIA 显卡与驱动版本（例如驱动 ≥ 560 默认推荐 `CUDA 12.6`），选择国内镜像源后点击 **「一键国内源安装」** 即可自动安装到独立目录；若旧目录存在 DLL 占用，程序会自动切换隔离槽位并在完成后提示一键重启生效。
+- **轻量版首次启动**时会自动检测 AI 深度推理依赖（`torch`、`torchvision`、`timm`、`einops`、`easydict`）：
+  - 若环境健康，启动零安装、零下载。
+  - 若仅使用**视差版 3D**、**左右眼合并**或**视频裁切**，可直接点击 **「暂不安装（跳过）」**。
+  - 若仅缺少小包（例如 `einops` / `easydict` / `timm`）且 `torch` 与 `torchvision` 正常，安装器仅增量补装缺失小包，不会重新下载或覆盖 PyTorch。
+  - 若检测到程序内置模块缺失、Python ABI 错配或无可用安装器，会直接提示准确诊断原因和处理方式，不会陷入重装 PyTorch 循环。
+  - 首次安装或修复损坏环境时，会先在独立暂存目录安装并通过完整性与导入验证，再原子切换指针文件；若旧环境正在被加载或锁定，会提示重启 Bare3D 后生效。安装日志持久化脱敏保存至 `%LOCALAPPDATA%\Bare3D\logs\`。
 - 首次进入软件后，建议在左下角 **「系统设置」** 点击 **「一键检测并应用主机最优配置」**，自动匹配本机最优的编码器、深度推理设备与立体合成后端。
 
 ### 2. 视差版 3D（批量快速转换）
@@ -178,6 +182,7 @@ pip install --no-deps timm
 
 - **配置文件**：`%LOCALAPPDATA%\Bare3D\config.json`
 - **外置 AI 依赖**（轻量版）：`%LOCALAPPDATA%\Bare3D\ai_deps\`
+- **AI 环境安装日志**（脱敏持久化）：`%LOCALAPPDATA%\Bare3D\logs\`
 - **AI 深度模型权重**：`%LOCALAPPDATA%\Bare3D\models\`（若程序安装目录自带 `models/` 权重则优先读取安装目录）
 
 ## 致谢与参考开源项目

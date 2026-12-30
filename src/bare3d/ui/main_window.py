@@ -10,7 +10,7 @@ from qfluentwidgets import FluentIcon, FluentWindow, MessageBox, NavigationItemP
 from bare3d import __app_name__, __version__
 from bare3d.config import ConfigManager
 from bare3d.core import HardwareReport
-from bare3d.core.ai_env_manager import check_ai_runtime_status
+from bare3d.core.ai_env_manager import check_ai_runtime_status, cleanup_stale_slots
 from bare3d.resources import get_app_icon
 from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
 from bare3d.ui.views import (
@@ -102,14 +102,20 @@ class Bare3DMainWindow(FluentWindow):
     def _check_ai_runtime_on_startup(self) -> None:
         status = check_ai_runtime_status()
         if status.is_ready:
+            # 仅在当前活动环境已验证健康时安全清理历史旧槽位与过期暂存目录
+            cleanup_stale_slots(status.target_dir)
             self.settings_view.trigger_hardware_scan(auto_apply=False)
             return
+        detail = status.diagnostic_hint or f"缺失或异常依赖: {', '.join(status.missing_packages + status.broken_packages)}"
         self.log_view.append_log(
-            f"[环境检测] 检测到缺失 AI 深度推理依赖: {', '.join(status.missing_packages)}（推荐后端: {status.recommended_cuda_tag}）"
+            f"[环境检测] 状态={status.error_kind} | {detail}（推荐后端: {status.recommended_cuda_tag}）"
         )
         dlg = AIRuntimeSetupDialog(status, self)
         dlg.exec()
-        if dlg.install_succeeded:
+        if dlg.install_succeeded and dlg.requires_restart:
+            self.log_view.append_log("[环境检测] 新 AI 推理环境已安装并验证通过，请重启 Bare3D 后生效。")
+            self.settings_view.trigger_hardware_scan(auto_apply=False)
+        elif dlg.install_succeeded:
             self.settings_view.trigger_hardware_scan(auto_apply=True)
             self.depth_view.refresh_models()
         else:
