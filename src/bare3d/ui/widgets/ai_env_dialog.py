@@ -56,6 +56,7 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         self._cleaned_up = False
         self._close_after_finish = False
         self._pending_done_result: Optional[int] = None
+        self._pending_result: Optional[tuple[bool, str]] = None
         self._log_file_path: str = ""
         self.install_succeeded = False
         self.requires_restart = False
@@ -195,6 +196,10 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         self.log_box.clear()
         self.log_box.appendPlainText(f"准备执行：{self._plan.summary}")
 
+        self._cleaned_up = False
+        self._pending_result = None
+        self._close_after_finish = False
+        self._pending_done_result = None
         self._worker = AIRuntimeInstallerWorker(
             cuda_tag=cuda_tag,
             mirror_key=mirror_key,
@@ -203,7 +208,8 @@ class AIRuntimeSetupDialog(MessageBoxBase):
             parent=self,
         )
         self._worker.log_line.connect(self._append_log)
-        self._worker.finished_signal.connect(self._on_finished)
+        self._worker.finished_signal.connect(self._on_result)
+        self._worker.finished.connect(self._on_thread_finished)
         self._worker.start()
 
     def _cancel_install(self) -> None:
@@ -225,20 +231,44 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         if not self._cleaned_up:
             self.log_box.appendPlainText(text)
 
-    def _on_finished(self, ok: bool, message: str) -> None:
+    def _on_result(self, ok: bool, message: str) -> None:
+        """仅缓存业务结果；关闭弹窗、允许重试或重启必须等待 QThread.finished 确认线程真正退出。"""
         if self._cleaned_up:
             return
+        self._pending_result = (ok, message)
+        if self._worker is not None and self._worker.log_file_path:
+            self._log_file_path = self._worker.log_file_path
+        if not self._close_after_finish:
+            self._append_log(f"\n[{'成功' if ok else '提示'}] {message}")
+            if self._worker is not None and self._worker.isRunning():
+                self.stop_btn.setEnabled(False)
+                self._append_log("正在等待后台清理与锁释放完成...")
+
+    def _on_finished(self, ok: bool, message: str) -> None:
+        """兼容入口：记录业务结果；若线程已退出则立即收口，否则等待 QThread.finished。"""
+        self._on_result(ok, message)
+        if self._worker is None or not self._worker.isRunning():
+            self._on_thread_finished()
+
+    def _on_thread_finished(self) -> None:
+        """仅在 QThread.finished（run() 及 finally 清理/锁释放/日志关闭全部完成）后执行收口。"""
+        if self._cleaned_up:
+            return
+        result = self._pending_result
+        self._pending_result = None
+        worker = self._worker
+
         self.progress_bar.stop()
         self.progress_bar.setVisible(False)
         self.stop_btn.setEnabled(False)
-        if self._worker is not None and self._worker.log_file_path:
-            self._log_file_path = self._worker.log_file_path
+        if worker is not None and worker.log_file_path:
+            self._log_file_path = worker.log_file_path
 
+        ok = bool(result[0]) if result is not None else False
         if self._close_after_finish:
-            # 后台线程已安全退出，现在才真正关闭对话框
             if ok:
                 self.install_succeeded = True
-                self.requires_restart = bool(self._worker is not None and self._worker.needs_restart)
+                self.requires_restart = bool(worker is not None and worker.needs_restart)
             pending = self._pending_done_result
             self._pending_done_result = None
             self._close_after_finish = False
@@ -248,6 +278,9 @@ class AIRuntimeSetupDialog(MessageBoxBase):
             else:
                 super().close()
             return
+
+        if result is None:
+            self._append_log("\n[提示] 后台安装线程已退出，未收到明确结果，请查看日志后重试。")
 
         is_blocked = self._plan.mode == "blocked" or not self._status.installer_available
         if not ok and not is_blocked:
@@ -260,15 +293,14 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         self.yesButton.setEnabled(True)
         self.cancelButton.setEnabled(True)
 
-        self._append_log(f"\n[{'成功' if ok else '提示'}] {message}")
         if self._log_file_path:
             self._append_log(f"安装日志已保存：{self._log_file_path}")
 
         if ok:
             self.install_succeeded = True
-            self.requires_restart = bool(self._worker is not None and self._worker.needs_restart)
+            self.requires_restart = bool(worker is not None and worker.needs_restart)
             if self.requires_restart:
-                self.target_label.setText(f"新隔离安装路径（待重启生效）：{self._worker.actual_install_dir}")
+                self.target_label.setText(f"新隔离安装路径（待重启生效）：{worker.actual_install_dir}")
                 self.yesButton.setText("立即重启 Bare3D")
                 try:
                     self.yesButton.clicked.disconnect()
@@ -279,7 +311,10 @@ class AIRuntimeSetupDialog(MessageBoxBase):
                 self.yesButton.setText("完成并进入软件")
 
     def _restart_app(self) -> None:
-        self._cleanup()
+        if self._worker is not None and self._worker.isRunning():
+            self._request_cancel_and_defer_close(done_result=None)
+            return
+        self._disconnect_worker()
         if getattr(sys, "frozen", False) or "__compiled__" in globals():
             subprocess.Popen([sys.executable, *sys.argv[1:]])
         else:
@@ -295,14 +330,15 @@ class AIRuntimeSetupDialog(MessageBoxBase):
         if self._worker is not None:
             if self._worker.log_file_path:
                 self._log_file_path = self._worker.log_file_path
-            try:
-                self._worker.log_line.disconnect(self._append_log)
-            except (TypeError, RuntimeError):
-                pass
-            try:
-                self._worker.finished_signal.disconnect(self._on_finished)
-            except (TypeError, RuntimeError):
-                pass
+            for sig, slot in (
+                (self._worker.log_line, self._append_log),
+                (self._worker.finished_signal, self._on_result),
+                (self._worker.finished, self._on_thread_finished),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
 
     def _request_cancel_and_defer_close(self, done_result: Optional[int] = None) -> None:
         self._close_after_finish = True

@@ -737,6 +737,133 @@ class TestAIRuntimeRepair(unittest.TestCase):
         self.assertFalse(dlg._close_after_finish)
         parent.close()
 
+    def test_real_qthread_close_before_result_and_during_cleanup(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtWidgets import QApplication, QWidget
+        from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        def _run_case(close_delay_ms: int, cleanup_delay_s: float) -> None:
+            parent = QWidget()
+            st = mgr.AIRuntimeStatus(
+                torch_installed=False,
+                missing_packages=["torch"],
+                error_kind=mgr.ERROR_MISSING_DEPS,
+                needs_torch_install=True,
+                installer_available=True,
+                target_dir=os.path.join(self.local_app_data, "Bare3D", "ai_deps", mgr.get_python_tag()),
+            )
+            dlg = AIRuntimeSetupDialog(st, parent)
+            loop = QEventLoop()
+            events = {"dlg_finished_running": None, "dlg_finished_lock_free": None, "saw_cleanup": False, "premature_cleanup": False}
+            cleanup_started = {"flag": False}
+
+            def slow_step(self_w, *args, **kwargs):
+                time.sleep(0.2)
+                return False, "network", "ReadTimeout: simulated failure"
+
+            def slow_rmtree(path):
+                cleanup_started["flag"] = True
+                events["saw_cleanup"] = True
+                if dlg._cleaned_up:
+                    events["premature_cleanup"] = True
+                time.sleep(cleanup_delay_s)
+                shutil.rmtree(mgr._win_long_path(path), ignore_errors=True)
+
+            def on_dlg_finished(_code: int) -> None:
+                events["dlg_finished_running"] = bool(dlg._worker is not None and dlg._worker.isRunning())
+                lk = mgr._InstallFileLock()
+                can_acquire = lk.acquire()
+                events["dlg_finished_lock_free"] = can_acquire
+                if can_acquire:
+                    lk.release()
+                loop.quit()
+
+            dlg.finished.connect(on_dlg_finished)
+
+            with (
+                patch.object(mgr.AIRuntimeInstallerWorker, "_run_step_with_fallback", slow_step),
+                patch("bare3d.core.ai_env_manager._rmtree_safe", side_effect=slow_rmtree),
+                patch("bare3d.core.ai_env_manager.find_installer_command_with_reason", return_value=("pip", [sys.executable, "-m", "pip", "install"], "", [sys.executable])),
+            ):
+                dlg._start_install()
+                if close_delay_ms >= 0:
+                    QTimer.singleShot(close_delay_ms, lambda: dlg.done(0))
+                else:
+                    # 轮询等到真正进入 _rmtree_safe 清理阶段再触发 close
+                    poll = QTimer()
+
+                    def _trigger_on_cleanup() -> None:
+                        if cleanup_started["flag"]:
+                            poll.stop()
+                            dlg.done(0)
+
+                    poll.timeout.connect(_trigger_on_cleanup)
+                    poll.start(10)
+
+                timeout_timer = QTimer()
+                timeout_timer.setSingleShot(True)
+                timeout_timer.timeout.connect(loop.quit)
+                timeout_timer.start(5000)
+                loop.exec()
+                timeout_timer.stop()
+
+            self.assertTrue(events["saw_cleanup"], "Expected finally cleanup to execute")
+            self.assertFalse(events["premature_cleanup"], "Dialog cleaned up before finally finished")
+            self.assertIsNotNone(events["dlg_finished_running"], "Dialog hung and never emitted finished")
+            self.assertFalse(events["dlg_finished_running"], "Dialog finished while QThread was still running")
+            self.assertTrue(events["dlg_finished_lock_free"], "Install lock still held when dialog finished")
+            self.assertTrue(dlg._cleaned_up)
+            self.assertFalse(dlg._worker.isRunning())
+            parent.close()
+
+        import shutil
+
+        # 场景 A：结果返回前（50ms）调用 dlg.done(0)，清理耗时 0.8s
+        _run_case(close_delay_ms=50, cleanup_delay_s=0.8)
+        # 场景 B：进入 finally _rmtree_safe 清理期间调用 dlg.done(0)，清理耗时 0.8s
+        _run_case(close_delay_ms=-1, cleanup_delay_s=0.8)
+
+    def test_worker_emits_finished_signal_after_cleanup_and_lock_release(self) -> None:
+        order = []
+        status = mgr.AIRuntimeStatus(
+            torch_installed=False,
+            missing_packages=["torch"],
+            error_kind=mgr.ERROR_MISSING_DEPS,
+            needs_torch_install=True,
+        )
+        worker = mgr.AIRuntimeInstallerWorker(cuda_tag="cu126", status=status)
+
+        def on_sig(ok, msg):
+            lk = mgr._InstallFileLock()
+            free = lk.acquire()
+            if free:
+                lk.release()
+            order.append(("signal", ok, free))
+
+        def track_rmtree(path):
+            order.append(("rmtree", True, True))
+            import shutil
+
+            shutil.rmtree(mgr._win_long_path(path), ignore_errors=True)
+
+        worker.finished_signal.connect(on_sig)
+        with (
+            patch.object(mgr.AIRuntimeInstallerWorker, "_run_step_with_fallback", return_value=(False, "network", "err")),
+            patch("bare3d.core.ai_env_manager._rmtree_safe", side_effect=track_rmtree),
+            patch("bare3d.core.ai_env_manager.find_installer_command_with_reason", return_value=("pip", [sys.executable, "-m", "pip", "install"], "", [sys.executable])),
+        ):
+            worker.run()
+
+        self.assertEqual(len(order), 2)
+        self.assertEqual(order[0][0], "rmtree")
+        self.assertEqual(order[1][0], "signal")
+        self.assertFalse(order[1][1])
+        self.assertTrue(order[1][2], "Lock must already be released when finished_signal emits")
+
     def test_set_active_ai_deps_dir_atomic_pointer(self) -> None:
         target = os.path.join(self.local_app_data, "Bare3D", "ai_deps", f"{mgr.get_python_tag()}_r42")
         os.makedirs(target, exist_ok=True)

@@ -1497,6 +1497,7 @@ class AIRuntimeInstallerWorker(QThread):
         self._cancelled = False
         self._proc: Optional[subprocess.Popen] = None
         self._log_handle = None
+        self._final_result: Optional[Tuple[bool, str]] = None
 
     def _open_log_file(self) -> None:
         try:
@@ -1543,7 +1544,8 @@ class AIRuntimeInstallerWorker(QThread):
         safe = redact_log_line(message)
         self._write_log_file(f"[{'OK' if ok else 'FAIL'}:{self.error_kind or 'none'}] {safe}")
         self.log_line.emit(safe)
-        self.finished_signal.emit(ok, safe)
+        # 延迟到 run() 的 finally 完成暂存清理、释放锁与关闭日志后再 emit finished_signal
+        self._final_result = (ok, safe)
 
     def _abort_if_cancelled(self) -> bool:
         if self._cancelled:
@@ -1640,6 +1642,7 @@ class AIRuntimeInstallerWorker(QThread):
 
     def run(self) -> None:
         self._open_log_file()
+        self._final_result = None
         lock = _InstallFileLock()
         staging_dir = ""
         try:
@@ -1861,3 +1864,9 @@ class AIRuntimeInstallerWorker(QThread):
                 _rmtree_safe(staging_dir)
             lock.release()
             self._close_log_file()
+            final_ok, final_msg = (
+                self._final_result
+                if self._final_result is not None
+                else (False, "安装过程意外中止，原有可用环境未被改动")
+            )
+            self.finished_signal.emit(final_ok, final_msg)
