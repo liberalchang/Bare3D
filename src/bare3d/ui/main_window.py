@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QCursor
 from PySide6.QtWidgets import QApplication
 from fluentkit import FluentIcon, FluentWindow, MessageBox, NavigationItemPosition
@@ -10,7 +10,7 @@ from fluentkit import FluentIcon, FluentWindow, MessageBox, NavigationItemPositi
 from bare3d import __app_name__, __version__
 from bare3d.config import ConfigManager
 from bare3d.core import HardwareReport
-from bare3d.core.ai_env_manager import check_ai_runtime_status, cleanup_stale_slots
+from bare3d.core.ai_env_manager import cleanup_stale_slots
 from bare3d.resources import get_app_icon
 from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
 from bare3d.ui.views import (
@@ -23,12 +23,28 @@ from bare3d.ui.views import (
 )
 
 
+class AIRuntimeCheckWorker(QThread):
+    """后台校验 AI 推理运行时，避免启动时在 UI 线程导入 torch 阻塞界面。"""
+
+    status_ready = Signal(object)
+
+    def run(self) -> None:
+        from bare3d.core.ai_env_manager import check_ai_runtime_status
+
+        try:
+            status = check_ai_runtime_status()
+        except Exception:
+            status = None
+        self.status_ready.emit(status)
+
+
 class Bare3DMainWindow(FluentWindow):
     """统一整合视差版、深度图版、左右眼合并、视频裁切、日志与设置的 Fluent 主窗口。"""
 
     def __init__(self, config_manager: ConfigManager) -> None:
         super().__init__()
         self.config_manager = config_manager
+        self._ai_status_worker = None
 
         self._init_window()
         self._init_views()
@@ -103,7 +119,18 @@ class Bare3DMainWindow(FluentWindow):
         if QApplication.activeModalWidget() is not None:
             QTimer.singleShot(800, self._check_ai_runtime_on_startup)
             return
-        status = check_ai_runtime_status()
+        if self._ai_status_worker is not None and self._ai_status_worker.isRunning():
+            return
+        worker = AIRuntimeCheckWorker(self)
+        worker.status_ready.connect(self._on_ai_runtime_status_checked, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(worker.deleteLater)
+        self._ai_status_worker = worker
+        worker.start()
+
+    def _on_ai_runtime_status_checked(self, status) -> None:
+        if status is None:
+            self.settings_view.trigger_hardware_scan(auto_apply=False)
+            return
         if status.is_ready:
             # 仅在当前活动环境已验证健康时安全清理历史旧槽位与过期暂存目录
             cleanup_stale_slots(status.target_dir)
@@ -155,4 +182,6 @@ class Bare3DMainWindow(FluentWindow):
             for v in (self.parallax_view, self.depth_view, self.merge_view, self.crop_view):
                 v.stop_if_running()
         self.settings_view.stop_if_running()
+        if self._ai_status_worker is not None and self._ai_status_worker.isRunning():
+            self._ai_status_worker.wait(3000)
         event.accept()
