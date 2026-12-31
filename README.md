@@ -120,7 +120,7 @@ pip install --no-deps timm
 
 | 模式 | 命令 | 典型体积 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **轻量版 (`lite`)** | `.\.venv\Scripts\python.exe scripts/build_nuitka.py --mode lite` | ~100–300 MB | 不打包 PyTorch；用户首次启动自动检测本机显卡驱动，通过国内镜像源将匹配版 PyTorch 安装至独立目录 |
+| **轻量版 (`lite`)** | `.\.venv\Scripts\python.exe scripts/build_nuitka.py --mode lite` | ~100–300 MB | 不打包 PyTorch，但内置同版本 Python 3.13 运行时（含 pip）；用户首次启动自动检测本机显卡驱动，通过国内镜像源将匹配版 PyTorch 安装至独立目录，无需本机预装 Python |
 | **离线全量版 (`full`)** | `.\.venv\Scripts\python.exe scripts/build_nuitka.py --mode full` | ~2.6–3.2 GB | 自动将当前环境的 `torch` 与推理依赖拷贝至 `ai_deps/`，并开启 Inno Setup `DiskSpanning=yes` 分卷打包，开箱即用 |
 | **仅 Nuitka 编译** | `.\.venv\Scripts\python.exe scripts/build_nuitka.py --mode lite --skip-iscc` | — | 仅生成绿色版目录 `build_dist/<mode>/Bare3D.dist/`，跳过 Inno Setup 打包 |
 

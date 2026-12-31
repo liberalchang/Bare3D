@@ -56,6 +56,45 @@ class TestAIRuntimeRepair(unittest.TestCase):
         self.assertIn("--include-package=PIL", cmd)
         self.assertNotIn("--nofollow-import-to=unittest", cmd)
 
+    def test_packaged_app_prefers_bundled_python_runtime(self) -> None:
+        bundled_dir = os.path.join(self._tmp.name, "app_root")
+        os.makedirs(os.path.join(bundled_dir, "python"), exist_ok=True)
+        bundled_py = os.path.join(bundled_dir, "python", "python.exe")
+        with open(bundled_py, "wb") as f:
+            f.write(b"MZ")
+        maj, minor = sys.version_info.major, sys.version_info.minor
+        with (
+            patch.object(mgr, "_is_packaged", return_value=True),
+            patch.object(mgr, "get_app_root_dir", return_value=bundled_dir),
+            patch.object(mgr.shutil, "which", return_value=None),
+        ):
+            candidates = mgr._iter_python_candidates((maj, minor))
+            self.assertEqual(candidates[0], [bundled_py])
+
+            def fake_probe(cmd, ver):
+                return (True, f"{maj}.{minor}", "") if cmd == [bundled_py] else (False, "", "not found")
+
+            with patch.object(mgr, "_probe_python_candidate", side_effect=fake_probe):
+                kind, base_cmd, err, verify_cmd = mgr.find_installer_command_with_reason((maj, minor))
+            self.assertEqual(kind, "pip")
+            self.assertEqual(err, "")
+            self.assertEqual(verify_cmd, [bundled_py])
+            self.assertEqual(base_cmd, [bundled_py, "-m", "pip", "install"])
+
+    def test_build_nuitka_bundles_python_runtime(self) -> None:
+        bn = _load_build_nuitka_module()
+        fake_runtime = Path(self._tmp.name) / "fake_runtime"
+        fake_runtime.mkdir()
+        (fake_runtime / "python.exe").write_bytes(b"MZ")
+        (fake_runtime / "Lib").mkdir()
+        (fake_runtime / "Lib" / "marker.txt").write_text("ok", encoding="utf-8")
+        dist_dir = Path(self._tmp.name) / "dist"
+        dist_dir.mkdir()
+        with patch.object(bn, "ensure_bundled_python_runtime", return_value=fake_runtime):
+            bn.bundle_python_runtime(sys.executable, dist_dir)
+        self.assertTrue((dist_dir / "python" / "python.exe").is_file())
+        self.assertTrue((dist_dir / "python" / "Lib" / "marker.txt").is_file())
+
     def test_windows_store_stub_detection(self) -> None:
         stub = r"C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\python3.exe"
         real = r"C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"

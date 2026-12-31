@@ -5,6 +5,7 @@
    - Nuitka 仅编译 bare3d 核心与 Qt/OpenCV/NumPy，排除重型 PyTorch 包
    - 保留完整 stdlib（含 unittest/asyncio/xml.etree/ctypes.util/logging/cProfile/profile 等）
      与完整 PIL 子模块，确保后续外置 ai_deps 中的 torch/torchvision/timm 等可被正常导入
+   - 内置同版本官方 Python 3.13 嵌入式运行时（含 pip）至 dist/python/，未安装 Python 的机器也能安装 AI 依赖
    - 写入 ai_mode.json="lite"，用户首次启动先本地校验，仅在缺失或损坏时安全暂存安装
 2. --mode full（离线全量版，约 2.6-3.2 GB）：
    - Nuitka 同样只编译核心代码（避免编译 PyTorch 耗时半小时）
@@ -27,6 +28,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -314,6 +317,96 @@ def run_nuitka_build(python_exe: str, mode: str, clean: bool, build_root: Option
     return dist_dir
 
 
+def _download_file(url: str, dst: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "Bare3D-Build/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dst, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def ensure_bundled_python_runtime(python_exe: str) -> Path:
+    """准备与构建 Python 同版本的官方嵌入式运行时（含 pip），缓存于 build_dist/。"""
+    cache_root = BUILD_ROOT / "_python_runtime_cache"
+    version = subprocess.run(
+        [python_exe, "-c", "import platform; print(platform.python_version())"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip().splitlines()[-1]
+    major, minor = version.split(".")[:2]
+    runtime_name = f"python-{version}-embed-amd64"
+    runtime_dir = cache_root / runtime_name
+    py_exe = runtime_dir / "python.exe"
+
+    def _runtime_ready() -> bool:
+        if not py_exe.is_file():
+            return False
+        try:
+            probe = subprocess.run(
+                [str(py_exe), "-c", "import pip, ssl, json"],
+                capture_output=True,
+                timeout=30,
+            )
+            return probe.returncode == 0
+        except Exception:
+            return False
+
+    if _runtime_ready():
+        return runtime_dir
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    if runtime_dir.exists():
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    zip_path = cache_root / f"{runtime_name}.zip"
+    url = f"https://www.python.org/ftp/python/{version}/{runtime_name}.zip"
+    if not zip_path.is_file():
+        print(f"[Python 运行时] 下载 {url}")
+        _download_file(url, zip_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(runtime_dir)
+
+    pth = runtime_dir / f"python{major}{minor}._pth"
+    if pth.is_file():
+        lines = [
+            line
+            for line in pth.read_text(encoding="utf-8").splitlines()
+            if line.strip() not in ("import site", "#import site", "Lib\\site-packages", "Lib/site-packages")
+        ]
+        out_lines: List[str] = []
+        for line in lines:
+            out_lines.append(line)
+            if line.strip() == ".":
+                out_lines.append("Lib\\site-packages")
+        out_lines.append("import site")
+        pth.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+    get_pip = cache_root / "get-pip.py"
+    if not get_pip.is_file():
+        print("[Python 运行时] 下载 get-pip.py")
+        _download_file("https://bootstrap.pypa.io/get-pip.py", get_pip)
+    print("[Python 运行时] 为内置 Python 引导安装 pip ...")
+    res = subprocess.run(
+        [str(py_exe), str(get_pip), "--no-warn-script-location"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode != 0 or not _runtime_ready():
+        raise RuntimeError(f"内置 Python pip 引导失败: {res.stdout}\n{res.stderr}")
+    return runtime_dir
+
+
+def bundle_python_runtime(python_exe: str, dist_dir: Path) -> None:
+    src = ensure_bundled_python_runtime(python_exe)
+    dst = dist_dir / "python"
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+    print(f"[资源] 已内置 Python {src.name} 运行时: {dst}")
+
+
 def assemble_runtime_assets(
     dist_dir: Path,
     python_exe: str,
@@ -378,7 +471,13 @@ def assemble_runtime_assets(
         else:
             print("[提示] 未找到 ffmpeg-*/bin/ffmpeg.exe，跳过内置 FFmpeg")
 
-    # 5. full 离线版额外拷贝 AI 运行时依赖至 ai_deps/
+    # 5. 内置同版本 Python 运行时（含 pip），确保 Lite 安装版在未安装 Python 的机器上也能安装 AI 依赖
+    try:
+        bundle_python_runtime(python_exe, dist_dir)
+    except Exception as exc:
+        print(f"[警告] 内置 Python 运行时准备失败（Lite 安装 AI 依赖仍可依赖系统 Python {sys.version_info.major}.{sys.version_info.minor}）: {exc}")
+
+    # 6. full 离线版额外拷贝 AI 运行时依赖至 ai_deps/
     if mode == "full":
         copy_full_ai_deps(python_exe, dist_dir)
 
