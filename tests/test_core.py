@@ -338,6 +338,28 @@ class TestBare3DCore(unittest.TestCase):
             self.assertEqual(right.shape, frame.shape)
             self.assertEqual(left.dtype, np.uint8)
 
+    def test_packaged_depth_worker_uses_executable_dir_as_project_root(self) -> None:
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import tempfile
+
+        from bare3d.core import depth_worker
+
+        fake_exe = os.path.join(tempfile.gettempdir(), "Bare3D_Test_Root", "Bare3D.exe")
+        had_path = list(sys.path)
+        try:
+            with (
+                patch.object(depth_worker, "_is_packaged", return_value=True),
+                patch.object(depth_worker.sys, "executable", fake_exe),
+            ):
+                est = depth_worker.DepthEstimator("models", "video_depth_anything_vits")
+                root = est._ensure_project_on_path()
+            self.assertEqual(root, Path(fake_exe).resolve().parent)
+            self.assertEqual(sys.path[0], str(root))
+        finally:
+            sys.path[:] = had_path
+
     def test_iw3_mlbw_neural_stereo_end_to_end(self) -> None:
         import tempfile
 

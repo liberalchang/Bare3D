@@ -152,9 +152,17 @@ class SingleFramePreviewWorker(QThread):
                     self.depth_accel,
                     extra_models_dirs=self.extra_models_dirs,
                 )
-                if not estimator.load_model():
+                load_logs: list[str] = []
+                if not estimator.load_model(log=load_logs.append):
                     if not self._cancelled:
-                        self.preview_failed.emit(f"深度模型加载失败: {self.model_type}")
+                        detail = ""
+                        for line in reversed(load_logs):
+                            text = line.strip().splitlines()[0].strip() if line.strip() else ""
+                            if text:
+                                detail = text
+                                break
+                        suffix = f"（{detail}）" if detail else ""
+                        self.preview_failed.emit(f"深度模型加载失败: {self.model_type}{suffix}")
                     return
                 created_estimator = True
                 self.result_estimator = estimator

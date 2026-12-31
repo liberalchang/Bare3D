@@ -113,6 +113,17 @@ def describe_model(model_name: str) -> str:
     return "自定义 TorchScript / PyTorch 深度模型：请确保输入输出格式与推理管线兼容。"
 
 
+def _is_packaged() -> bool:
+    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+
+
+def _get_app_root_dir() -> Path:
+    """返回应用根目录：打包版为可执行文件所在目录，源码运行时为仓库根目录。"""
+    if _is_packaged():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[3]
+
+
 def _collect_search_dirs(models_dir: str, extra_dirs: Optional[List[str]] = None) -> List[str]:
     dirs: List[str] = []
     seen: set[str] = set()
@@ -208,7 +219,7 @@ class DepthEstimator:
         return resolve_model_file(self.models_dir, self.model_type, extra_dirs=self.extra_models_dirs)
 
     def _ensure_project_on_path(self) -> Path:
-        project_root = Path(__file__).resolve().parents[3]
+        project_root = _get_app_root_dir()
         if str(project_root) not in sys.path:
             sys.path.insert(0, str(project_root))
         return project_root

@@ -123,9 +123,12 @@ class Bare3DMainWindow(FluentWindow):
             return
         worker = AIRuntimeCheckWorker(self)
         worker.status_ready.connect(self._on_ai_runtime_status_checked, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_ai_status_worker_finished)
         self._ai_status_worker = worker
         worker.start()
+
+    def _on_ai_status_worker_finished(self) -> None:
+        self._ai_status_worker = None
 
     def _on_ai_runtime_status_checked(self, status) -> None:
         if status is None:
