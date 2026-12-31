@@ -73,6 +73,12 @@ def _apply_initial_theme(mode: str, color: str) -> None:
 
 
 def main() -> int:
+    if "--self-test" in sys.argv:
+        from bare3d.self_test import run_self_test
+
+        idx = sys.argv.index("--self-test")
+        out_path = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
+        return run_self_test(out_path)
     _set_windows_app_user_model_id()
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

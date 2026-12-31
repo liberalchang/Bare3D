@@ -101,7 +101,12 @@ pip install --no-deps timm
 
 # 运行核心单元测试
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 运行整体功能自检（不含耗时视频合成），输出 JSON 报告
+.\.venv\Scripts\python.exe run.py --self-test build_dist\self_test_source.json
 ```
+
+完整测试范围、用例标准与准出条件见 [`docs/测试文档与标准.md`](docs/测试文档与标准.md)。安装版同样支持 `Bare3D.exe --self-test <report.json>`。
 
 ## 编译打包与发布
 

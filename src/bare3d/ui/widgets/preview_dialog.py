@@ -155,12 +155,18 @@ class SingleFramePreviewWorker(QThread):
                 load_logs: list[str] = []
                 if not estimator.load_model(log=load_logs.append):
                     if not self._cancelled:
+                        lines = [
+                            line.strip().splitlines()[0].strip()
+                            for line in load_logs
+                            if line.strip()
+                        ]
                         detail = ""
-                        for line in reversed(load_logs):
-                            text = line.strip().splitlines()[0].strip() if line.strip() else ""
-                            if text:
+                        for text in lines:
+                            if any(key in text for key in ("失败", "缺少", "未找到")):
                                 detail = text
                                 break
+                        if not detail and lines:
+                            detail = lines[-1]
                         suffix = f"（{detail}）" if detail else ""
                         self.preview_failed.emit(f"深度模型加载失败: {self.model_type}{suffix}")
                     return

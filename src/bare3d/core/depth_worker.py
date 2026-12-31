@@ -258,7 +258,9 @@ class DepthEstimator:
                 if log:
                     log(f"已通过视频时序引擎 ({mod_name}) 加载模型: {self.model_type} ({encoder})")
                 return True
-            except ImportError:
+            except ImportError as exc:
+                if log:
+                    log(f"导入推理源码包 {mod_name} 失败: {exc}")
                 continue
             except Exception as exc:
                 if log:

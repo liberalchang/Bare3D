@@ -55,6 +55,9 @@ class TestAIRuntimeRepair(unittest.TestCase):
         self.assertIn("--include-package=unittest", cmd)
         self.assertIn("--include-package=PIL", cmd)
         self.assertNotIn("--nofollow-import-to=unittest", cmd)
+        for pkg in ("video_depth_anything", "depth_anything_v2", "midas"):
+            self.assertTrue(os.path.isfile(os.path.join(PROJECT_ROOT, pkg, "__init__.py")), pkg)
+            self.assertIn(f"--nofollow-import-to={pkg}", cmd)
 
     def test_packaged_app_prefers_bundled_python_runtime(self) -> None:
         bundled_dir = os.path.join(self._tmp.name, "app_root")

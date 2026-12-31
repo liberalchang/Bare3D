@@ -55,6 +55,10 @@ NUITKA_EXCLUDE_MODULES = [
     "matplotlib",
     "pytest",
     "tkinter",
+    # 深度推理源码包运行时从安装根目录加载，避免被 Nuitka 编译成命名空间包存根后子模块无法导入
+    "video_depth_anything",
+    "depth_anything_v2",
+    "midas",
 ]
 
 # 外置 ai_deps（torch/torchvision/timm/einops/easydict/huggingface_hub/safetensors/yaml 及深度推理源码）
