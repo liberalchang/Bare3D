@@ -1,11 +1,11 @@
-"""Bare3D 主窗口：基于 PySide6-Fluent-Widgets-Liber 的 FluentWindow 统一架构。"""
+"""Bare3D 主窗口：基于 PySide6-Fluent-Kit 的 FluentWindow 统一架构。"""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QCloseEvent, QCursor
 from PySide6.QtWidgets import QApplication
-from qfluentwidgets import FluentIcon, FluentWindow, MessageBox, NavigationItemPosition
+from fluentkit import FluentIcon, FluentWindow, MessageBox, NavigationItemPosition
 
 from bare3d import __app_name__, __version__
 from bare3d.config import ConfigManager
@@ -100,6 +100,9 @@ class Bare3DMainWindow(FluentWindow):
         self.depth_view.stereo_videos_ready.connect(self.merge_view.prefill_stereo_videos)
 
     def _check_ai_runtime_on_startup(self) -> None:
+        if QApplication.activeModalWidget() is not None:
+            QTimer.singleShot(800, self._check_ai_runtime_on_startup)
+            return
         status = check_ai_runtime_status()
         if status.is_ready:
             # 仅在当前活动环境已验证健康时安全清理历史旧槽位与过期暂存目录

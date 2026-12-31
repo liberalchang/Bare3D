@@ -1,4 +1,4 @@
-"""Bare3D Fluent Design UI 模块（基于 PySide6-Fluent-Widgets-Liber）。"""
+"""Bare3D Fluent Design UI 模块（基于 PySide6-Fluent-Kit）。"""
 
 from .main_window import Bare3DMainWindow
 

@@ -1,6 +1,7 @@
 # 核心 UI 与基础依赖（使用 liberalchang 维护的 PySide6 Fluent 组件库）
 PySide6>=6.6.0
-PySide6-Fluent-Widgets-Liber>=1.11.3.post1
+PySide6-Fluent-Kit>=2.1.2
+PySide6-Frameless-Kit>=1.0.2
 numpy>=1.26.0
 Pillow>=10.0.0
 

@@ -27,20 +27,72 @@ def _get_user_data_dir() -> Path:
     return Path(local_app_data) / "Bare3D"
 
 
-def _default_models_dir() -> str:
-    app_models = _get_app_root() / "models"
+def get_bundled_models_dir() -> str:
+    """返回随程序安装的预置模型目录（打包环境下可能只读）。"""
+    return str(_get_app_root() / "models")
+
+
+def get_user_models_dir() -> str:
+    """返回当前用户可写的默认模型目录（开发模式仍使用项目根目录 models/）。"""
     if not _is_packaged():
-        return str(app_models)
-    # 打包环境：若安装目录 models/ 已有权重则优先复用；否则使用用户可写的 %LOCALAPPDATA%\Bare3D\models
-    if app_models.is_dir():
-        has_weights = any(
-            p.suffix.lower() in (".pt", ".pth") for p in app_models.iterdir() if p.is_file()
-        )
-        if has_weights:
-            return str(app_models)
+        return get_bundled_models_dir()
     user_models = _get_user_data_dir() / "models"
     user_models.mkdir(parents=True, exist_ok=True)
     return str(user_models)
+
+
+def is_directory_writable(path: str) -> bool:
+    """检测目录是否实际可创建并写入文件（避免 Program Files 只读导致下载失败）。"""
+    if not path:
+        return False
+    probe = None
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, f".bare3d_write_test_{os.getpid()}")
+        with open(probe, "wb") as f:
+            f.write(b"1")
+        return True
+    except OSError:
+        return False
+    finally:
+        if probe and os.path.exists(probe):
+            try:
+                os.remove(probe)
+            except OSError:
+                pass
+
+
+def resolve_writable_models_dir(configured_dir: str = "") -> str:
+    """返回实际可写的模型写入/下载目录；若配置目录只读则自动回退到用户目录。"""
+    cand = (configured_dir or "").strip()
+    if cand and is_directory_writable(cand):
+        return cand
+    return get_user_models_dir()
+
+
+def get_model_search_dirs(primary_models_dir: str = "") -> list[str]:
+    """返回按优先级排列的去重模型扫描目录（用户目录/配置目录优先，随包预置目录只读兜底）。"""
+    candidates = [
+        (primary_models_dir or "").strip(),
+        get_user_models_dir() if _is_packaged() else "",
+        get_bundled_models_dir(),
+    ]
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        norm = os.path.normcase(os.path.abspath(raw))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(raw)
+    return result
+
+
+def _default_models_dir() -> str:
+    # 打包环境默认始终使用用户可写目录，安装目录中的预置权重通过只读搜索路径复用
+    return get_user_models_dir()
 
 
 def _detect_system_ffmpeg() -> str:

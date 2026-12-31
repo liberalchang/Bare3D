@@ -12,6 +12,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from .mlbw_model import MLBW, MLBWNeuralAdapter
+
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[int], None]
 CancelCheck = Callable[[], bool]
@@ -21,15 +23,27 @@ STEREO_ENGINE_NEURAL_MLBW = "neural_mlbw"
 STEREO_ENGINE_OPENCV_CPU = "opencv_cpu"
 
 
-def scan_stereo_models(models_dir: str) -> List[str]:
-    """扫描 models/stereo/ 目录下的神经立体合成模型（如 mlbw_l2 / row_flow TorchScript 权重）。"""
-    stereo_dir = os.path.join(models_dir, "stereo")
-    if not os.path.isdir(stereo_dir):
-        return []
+def scan_stereo_models(models_dir: str, extra_dirs: Optional[List[str]] = None) -> List[str]:
+    """扫描主目录及附加目录下 stereo/ 子目录的神经立体合成模型（如 TorchScript .pt 权重）。"""
+    seen_dirs: set[str] = set()
+    seen_names: set[str] = set()
     found: List[str] = []
-    for name in sorted(os.listdir(stereo_dir)):
-        if name.lower().endswith((".pt", ".pth")):
-            found.append(os.path.join(stereo_dir, name))
+    for base_dir in [models_dir, *(extra_dirs or [])]:
+        if not base_dir:
+            continue
+        stereo_dir = os.path.join(base_dir, "stereo")
+        norm = os.path.normcase(os.path.abspath(stereo_dir))
+        if norm in seen_dirs or not os.path.isdir(stereo_dir):
+            continue
+        seen_dirs.add(norm)
+        try:
+            entries = sorted(os.listdir(stereo_dir))
+        except OSError:
+            continue
+        for name in entries:
+            if name.lower().endswith((".pt", ".pth")) and name.lower() not in seen_names:
+                seen_names.add(name.lower())
+                found.append(os.path.join(stereo_dir, name))
     return found
 
 
@@ -54,6 +68,7 @@ class StereoViewGenerator:
         stereo_engine: str = STEREO_ENGINE_GPU_GRID,
         models_dir: str = "",
         stereo_model_path: str = "",
+        extra_models_dirs: Optional[List[str]] = None,
     ) -> None:
         self.shift_strength = float(shift_strength)
         self.hardware_accel = hardware_accel.lower().split()[0] if hardware_accel else "cpu"
@@ -65,6 +80,7 @@ class StereoViewGenerator:
         self.stereo_engine = stereo_engine or STEREO_ENGINE_GPU_GRID
         self.models_dir = models_dir
         self.stereo_model_path = stereo_model_path
+        self.extra_models_dirs = list(extra_models_dirs or [])
 
         self._grid_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
         self._grid_lock = threading.Lock()
@@ -105,22 +121,68 @@ class StereoViewGenerator:
                     f"遮挡修复 {'开' if self.occlusion_heal else '关'})"
                 )
 
+    def _select_stereo_model(self, found: List[str]) -> str:
+        candidate = self.stereo_model_path
+        if candidate and os.path.exists(candidate):
+            return candidate
+        if not found:
+            return ""
+        # iw3 mlbw_l2 按视差范围分 d1(<=4)/d2(<=7)/d3(>7) 三档权重，优先匹配当前档位
+        divergence = self.shift_strength * 100.0
+        level = 1 if divergence <= 4.0 else (2 if divergence <= 7.0 else 3)
+        for path in found:
+            low = os.path.basename(path).lower()
+            if "iw3_mlbw_l2" in low and f"_d{level}_" in low:
+                return path
+        return found[0]
+
+    def _load_mlbw_checkpoint(
+        self, checkpoint: dict, path: str, device, log: Optional[LogCallback]
+    ):
+        kwargs = checkpoint.get("kwargs") or {}
+        extra = kwargs.get("kwargs") or {}
+        try:
+            model = MLBW(
+                num_layers=int(kwargs.get("num_layers", 2)),
+                base_dim=int(kwargs.get("base_dim", 32)),
+                small=bool(kwargs.get("small", False)),
+                cycle=bool(kwargs.get("cycle", extra.get("cycle", False))),
+                hole_mask=bool(kwargs.get("hole_mask", extra.get("hole_mask", False))),
+            )
+            model.load_state_dict(checkpoint["state_dict"])
+            model.delta_output = True
+            model = model.to(device).eval()
+            adapter = MLBWNeuralAdapter(model).to(device).eval()
+        except Exception as exc:
+            if log:
+                log(f"加载 iw3 MLBW 神经立体模型失败 ({exc})，自动回退至 PyTorch GPU 重映射")
+            return None
+        if log:
+            log(f"已加载 iw3 MLBW 神经立体合成模型: {os.path.basename(path)}")
+        return adapter
+
     def _init_neural_model(self, log: Optional[LogCallback] = None) -> None:
-        """尝试从 models/stereo/ 加载神经立体合成权重（如 iw3 mlbw_l2 TorchScript）。"""
+        """尝试从 models/stereo/ 加载神经立体合成权重（iw3 MLBW 官方权重或 TorchScript）。"""
         self._neural_initialized = True
         import torch
 
-        candidate = self.stereo_model_path
-        if not candidate or not os.path.exists(candidate):
-            found = scan_stereo_models(self.models_dir) if self.models_dir else []
-            candidate = found[0] if found else ""
+        candidate = ""
+        if self.stereo_model_path and os.path.exists(self.stereo_model_path):
+            candidate = self.stereo_model_path
+        else:
+            found = (
+                scan_stereo_models(self.models_dir, extra_dirs=self.extra_models_dirs)
+                if (self.models_dir or self.extra_models_dirs)
+                else []
+            )
+            candidate = self._select_stereo_model(found)
 
         if not candidate:
             if log and not self._neural_fallback_logged:
                 self._neural_fallback_logged = True
                 stereo_dir = os.path.join(self.models_dir, "stereo") if self.models_dir else "models/stereo"
                 log(
-                    f"未在 {stereo_dir} 检测到神经立体模型（如 mlbw_l2.pt），"
+                    f"未在 {stereo_dir} 检测到神经立体模型（如 iw3_mlbw_l2_d1_*.pth），"
                     "当前自动使用 PyTorch GPU 高质量重映射 + 边缘膨胀 + 遮挡修复执行"
                 )
             return
@@ -131,7 +193,17 @@ class StereoViewGenerator:
                 model = torch.jit.load(candidate, map_location=device)
             except Exception:
                 model = torch.load(candidate, map_location=device, weights_only=False)
-            if isinstance(model, torch.nn.Module):
+            if isinstance(model, dict) and "state_dict" in model:
+                name = str(model.get("name", ""))
+                if name and name != "sbs.mlbw":
+                    if log:
+                        log(
+                            f"神经立体文件 {os.path.basename(candidate)} 为不支持的模型类型 ({name})，"
+                            "自动回退至 PyTorch GPU 重映射"
+                        )
+                    return
+                self._neural_model = self._load_mlbw_checkpoint(model, candidate, device, log)
+            elif isinstance(model, torch.nn.Module):
                 model = model.to(device).eval()
                 self._neural_model = model
                 if log:

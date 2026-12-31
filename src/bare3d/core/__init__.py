@@ -2,7 +2,7 @@
 
 from .crop_calculator import CropMethod, CropParams, VideoInfo, calculate_crop_params, closest_ratio_label
 from .depth_pipeline import DepthPipelineConfig, DepthPipelineWorker
-from .depth_worker import DepthMapWorker, detect_model_family, scan_local_models
+from .depth_worker import DepthMapWorker, describe_model, detect_model_family, resolve_model_file, scan_local_models
 from .ffmpeg_service import FFmpegService, VideoCropWorker, VideoMergeWorker
 from .hardware import (
     GpuDiagnosticsWorker,
@@ -31,7 +31,9 @@ __all__ = [
     "DepthPipelineConfig",
     "DepthPipelineWorker",
     "DepthMapWorker",
+    "describe_model",
     "detect_model_family",
+    "resolve_model_file",
     "scan_local_models",
     "FFmpegService",
     "VideoCropWorker",

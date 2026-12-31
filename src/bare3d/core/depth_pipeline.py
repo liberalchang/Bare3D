@@ -90,6 +90,7 @@ class DepthPipelineConfig:
     stereo_model_path: str = ""  # 可选：指定神经立体权重路径
     sbs_mode: str = "full"  # full (全宽并排) | half (半宽并排)
     output_dir: str = ""  # 留空则输出到原视频所在目录
+    extra_models_dirs: tuple[str, ...] = ()  # 附加只读模型目录（如安装目录 models/）
 
 
 class DepthPipelineWorker(QThread):
@@ -194,6 +195,7 @@ class DepthPipelineWorker(QThread):
                 models_dir=self.cfg.models_dir,
                 model_type=self.cfg.model_type,
                 hardware_accel=self.cfg.depth_accel,
+                extra_models_dirs=list(self.cfg.extra_models_dirs),
             )
             if not estimator.load_model(log=self.log_message.emit):
                 self.finished_signal.emit(False, "深度模型加载失败", {})
@@ -215,6 +217,7 @@ class DepthPipelineWorker(QThread):
                 stereo_engine=self.cfg.stereo_engine,
                 models_dir=self.cfg.models_dir,
                 stereo_model_path=self.cfg.stereo_model_path,
+                extra_models_dirs=list(self.cfg.extra_models_dirs),
             )
             stereo.prepare(log=self.log_message.emit)
 

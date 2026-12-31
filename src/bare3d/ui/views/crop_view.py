@@ -7,7 +7,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QButtonGroup, QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
@@ -28,6 +28,7 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
+from bare3d.ui.dialog_utils import native_dialog_parent
 from bare3d.config import ConfigManager
 from bare3d.core import (
     CropMethod,
@@ -216,7 +217,7 @@ class CropView(ScrollArea):
             return
 
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择视频文件", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
+            native_dialog_parent(self), "选择视频文件", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
         )
         if not path:
             return
@@ -267,7 +268,7 @@ class CropView(ScrollArea):
         input_video = self.file_edit.text().strip()
         stem, _ = os.path.splitext(input_video)
         default_out = f"{stem}_cropped.mp4"
-        output_file, _ = QFileDialog.getSaveFileName(self, "保存裁切后的视频", default_out, "MP4 视频 (*.mp4)")
+        output_file, _ = QFileDialog.getSaveFileName(native_dialog_parent(self), "保存裁切后的视频", default_out, "MP4 视频 (*.mp4)")
         if not output_file:
             return
         if not output_file.lower().endswith(".mp4"):

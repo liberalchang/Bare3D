@@ -6,7 +6,7 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
-from qfluentwidgets import BodyLabel, CaptionLabel, ImageLabel, MessageBoxBase, SubtitleLabel
+from fluentkit import BodyLabel, CaptionLabel, ImageLabel, MessageBoxBase, SubtitleLabel
 
 from bare3d.resources import get_watermark_pixmap
 

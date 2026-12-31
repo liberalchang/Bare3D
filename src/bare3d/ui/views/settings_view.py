@@ -9,7 +9,7 @@ from typing import Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QSizePolicy, QWidget
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     ComboBox,
     ExpandLayout,
@@ -32,12 +32,13 @@ from qfluentwidgets import (
     setTheme,
 )
 
-from qfluentwidgets.components.widgets.switch_button import IndicatorPosition
+from fluentkit.components.widgets.switch_button import IndicatorPosition
 
 from bare3d import __version__
 from bare3d.config import ConfigManager
 from bare3d.core import GpuDiagnosticsWorker, HardwareCheckWorker, HardwareReport
 from bare3d.core.updater import DEFAULT_GITHUB_REPO, UpdateCheckWorker
+from bare3d.ui.dialog_utils import native_dialog_parent
 from bare3d.ui.widgets import GpuInfoDialog
 from bare3d.ui.widgets.update_dialog import UpdateDialog
 
@@ -387,7 +388,7 @@ class SettingsView(ScrollArea):
         self.modelsDirCard = FolderActionSettingCard(
             FluentIcon.FOLDER,
             "深度模型存放目录",
-            "用于存放 MiDaS / DPT 权重文件（.pt）",
+            "用户可写模型目录（.pt/.pth 与 stereo/ 子目录；打包版自动兼读随包预置模型）",
             self.pathGroup,
         )
         self.modelsDirCard.chooseClicked.connect(self._browse_models_dir)
@@ -547,7 +548,7 @@ class SettingsView(ScrollArea):
 
     def _browse_ffmpeg(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 FFmpeg 可执行文件", "", "可执行文件 (ffmpeg.exe ffmpeg);;所有文件 (*)"
+            native_dialog_parent(self), "选择 FFmpeg 可执行文件", "", "可执行文件 (ffmpeg.exe ffmpeg);;所有文件 (*)"
         )
         if not path:
             return
@@ -558,7 +559,7 @@ class SettingsView(ScrollArea):
         self.trigger_hardware_scan(auto_apply=False)
 
     def _browse_models_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择深度模型存放目录")
+        folder = QFileDialog.getExistingDirectory(native_dialog_parent(self), "选择深度模型存放目录")
         if not folder:
             return
         self._models_dir = folder

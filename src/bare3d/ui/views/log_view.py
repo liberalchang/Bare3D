@@ -6,7 +6,8 @@ from datetime import datetime
 
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from bare3d.ui.dialog_utils import native_dialog_parent
+from fluentkit import (
     CaptionLabel,
     CardWidget,
     FluentIcon,
@@ -86,7 +87,7 @@ class LogView(QWidget):
         InfoBar.success("已复制", "全部日志内容已复制到剪贴板", parent=self, duration=2000, position=InfoBarPosition.TOP)
 
     def _export_logs(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "导出日志文件", "bare3d.log", "日志文件 (*.log *.txt)")
+        path, _ = QFileDialog.getSaveFileName(native_dialog_parent(self), "导出日志文件", "bare3d.log", "日志文件 (*.log *.txt)")
         if not path:
             return
         try:

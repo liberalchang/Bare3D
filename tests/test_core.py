@@ -338,6 +338,68 @@ class TestBare3DCore(unittest.TestCase):
             self.assertEqual(right.shape, frame.shape)
             self.assertEqual(left.dtype, np.uint8)
 
+    def test_iw3_mlbw_neural_stereo_end_to_end(self) -> None:
+        import tempfile
+
+        import torch
+
+        from bare3d.core.mlbw_model import MLBW
+        from bare3d.core.stereo_worker import STEREO_ENGINE_NEURAL_MLBW
+
+        real_weight = os.path.join(PROJECT_ROOT, "models", "stereo", "iw3_mlbw_l2_d1_20250627.pth")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stereo_dir = os.path.join(tmpdir, "stereo")
+            os.makedirs(stereo_dir, exist_ok=True)
+            target = os.path.join(stereo_dir, "iw3_mlbw_l2_d1_20250627.pth")
+            if os.path.isfile(real_weight):
+                with open(real_weight, "rb") as src, open(target, "wb") as dst:
+                    dst.write(src.read())
+            else:
+                model = MLBW(num_layers=2, base_dim=32, small=False)
+                torch.save(
+                    {
+                        "name": "sbs.mlbw",
+                        "kwargs": {"num_layers": 2, "base_dim": 32, "small": False},
+                        "state_dict": model.state_dict(),
+                    },
+                    target,
+                )
+
+            gen = StereoViewGenerator(
+                shift_strength=0.04,
+                hardware_accel="cuda",
+                convergence=0.5,
+                stereo_engine=STEREO_ENGINE_NEURAL_MLBW,
+                models_dir=tmpdir,
+            )
+            logs = []
+            gen.prepare(log=logs.append)
+            self.assertEqual(type(gen._neural_model).__name__, "MLBWNeuralAdapter")
+            self.assertTrue(any("iw3 MLBW" in line for line in logs))
+            frame = np.random.randint(0, 255, (64, 96, 3), dtype=np.uint8)
+            depth = np.linspace(0.0, 1.0, 64 * 96, dtype=np.float32).reshape(64, 96)
+            left, right = gen.synthesize(frame, depth)
+            gen.release()
+            self.assertEqual(left.shape, frame.shape)
+            self.assertEqual(right.shape, frame.shape)
+            self.assertEqual(left.dtype, np.uint8)
+            self.assertFalse(np.array_equal(left, right))
+
+            # 多档位权重并存时按 divergence 自动选择 d2
+            gen2 = StereoViewGenerator(
+                shift_strength=0.05,
+                hardware_accel="cpu",
+                stereo_engine=STEREO_ENGINE_NEURAL_MLBW,
+                models_dir=tmpdir,
+            )
+            extra = os.path.join(stereo_dir, "iw3_mlbw_l2_d2_20250627.pth")
+            with open(extra, "wb") as f:
+                f.write(b"placeholder")
+            self.assertEqual(
+                os.path.basename(gen2._select_stereo_model([target, extra])),
+                "iw3_mlbw_l2_d2_20250627.pth",
+            )
+
     def test_updater_version_and_asset_selection(self) -> None:
         from bare3d.core.updater import (
             apply_mirror_prefix,
@@ -399,6 +461,326 @@ class TestBare3DCore(unittest.TestCase):
         chosen = select_release_asset(parsed, build_mode="lite")
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen["name"], "Bare3D-2.1.0-lite-setup.exe")
+
+    def test_describe_model_and_multi_dir_scanning(self) -> None:
+        import tempfile
+
+        from bare3d.core.depth_worker import describe_model, resolve_model_file, scan_local_models
+        from bare3d.core.stereo_worker import scan_stereo_models
+
+        self.assertIn("推荐主力", describe_model("video_depth_anything_vits"))
+        self.assertIn("DA-V2", describe_model("depth_anything_v2_custom_vitb"))
+        self.assertIn("MiDaS", describe_model("dpt_swin2_large_384"))
+        self.assertIn("自定义", describe_model("my_custom_net"))
+
+        with tempfile.TemporaryDirectory() as user_dir, tempfile.TemporaryDirectory() as bundled_dir:
+            # 模拟用户目录有一个新模型 + 同名覆盖模型，预置目录有两个模型
+            with open(os.path.join(user_dir, "video_depth_anything_vitb.pth"), "wb") as f:
+                f.write(b"user-b")
+            with open(os.path.join(user_dir, "video_depth_anything_vits.pth"), "wb") as f:
+                f.write(b"user-s")
+            with open(os.path.join(bundled_dir, "video_depth_anything_vits.pth"), "wb") as f:
+                f.write(b"bundled-s")
+            with open(os.path.join(bundled_dir, "dpt_swin2_large_384.pt"), "wb") as f:
+                f.write(b"bundled-midas")
+
+            found = scan_local_models(user_dir, extra_dirs=[bundled_dir])
+            self.assertEqual(
+                found,
+                ["video_depth_anything_vitb", "video_depth_anything_vits", "dpt_swin2_large_384"],
+            )
+            # 同名模型优先解析到主目录（用户目录）
+            resolved_s = resolve_model_file(user_dir, "video_depth_anything_vits", extra_dirs=[bundled_dir])
+            self.assertEqual(resolved_s, os.path.join(user_dir, "video_depth_anything_vits.pth"))
+            # 仅存在于预置目录的模型也能解析
+            resolved_m = resolve_model_file(user_dir, "dpt_swin2_large_384", extra_dirs=[bundled_dir])
+            self.assertEqual(resolved_m, os.path.join(bundled_dir, "dpt_swin2_large_384.pt"))
+
+            # stereo 子目录同样跨目录合并去重
+            os.makedirs(os.path.join(user_dir, "stereo"), exist_ok=True)
+            os.makedirs(os.path.join(bundled_dir, "stereo"), exist_ok=True)
+            with open(os.path.join(user_dir, "stereo", "demo.pt"), "wb") as f:
+                f.write(b"u")
+            with open(os.path.join(bundled_dir, "stereo", "demo.pt"), "wb") as f:
+                f.write(b"b")
+            with open(os.path.join(bundled_dir, "stereo", "extra.pt"), "wb") as f:
+                f.write(b"e")
+            stereo_found = scan_stereo_models(user_dir, extra_dirs=[bundled_dir])
+            self.assertEqual(
+                stereo_found,
+                [
+                    os.path.join(user_dir, "stereo", "demo.pt"),
+                    os.path.join(bundled_dir, "stereo", "extra.pt"),
+                ],
+            )
+
+    def test_model_download_catalog_and_dialog_logic(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from bare3d.ui.widgets.model_download_dialog import (
+            DEPTH_MODEL_CATALOG,
+            MODEL_CATALOG,
+            STEREO_MODEL_CATALOG,
+            ModelDownloadDialog,
+            ModelDownloadWorker,
+        )
+
+        self.assertGreaterEqual(len(STEREO_MODEL_CATALOG), 3)
+        self.assertEqual(len(MODEL_CATALOG), len(DEPTH_MODEL_CATALOG) + len(STEREO_MODEL_CATALOG))
+        for item in STEREO_MODEL_CATALOG:
+            self.assertEqual(item.get("subdir"), "stereo")
+            self.assertTrue(item.get("url", "").startswith("https://github.com/"))
+            self.assertTrue(item.get("filename", "").startswith("iw3_mlbw_l2_d"))
+            w = ModelDownloadWorker(item, ".")
+            self.assertEqual(w._build_candidate_urls(), [("GitHub Releases", item["url"])])
+
+        self.assertGreaterEqual(len(DEPTH_MODEL_CATALOG), 6)
+        for item in DEPTH_MODEL_CATALOG:
+            self.assertTrue(item.get("filename", "").endswith((".pt", ".pth")))
+            self.assertTrue(item.get("label"))
+            self.assertTrue(item.get("desc"))
+            if item.get("source_type") == "direct_url":
+                self.assertTrue(item.get("url", "").startswith("https://"))
+                w = ModelDownloadWorker(item, ".")
+                self.assertEqual(w._build_candidate_urls(), [("GitHub Releases", item["url"])])
+            else:
+                self.assertTrue(item.get("repo_id"))
+                w = ModelDownloadWorker(item, ".", endpoint="https://hf-mirror.example")
+                cands = w._build_candidate_urls()
+                self.assertEqual(len(cands), 2)
+                self.assertTrue(cands[0][1].startswith("https://hf-mirror.example/"))
+                self.assertTrue(cands[1][1].startswith("https://huggingface.co/"))
+
+        _app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(800, 600)
+        with tempfile.TemporaryDirectory() as user_dir, tempfile.TemporaryDirectory() as bundled_dir:
+            # 模拟两个随包预置权重（不在可写 user_dir）
+            with open(os.path.join(bundled_dir, "video_depth_anything_vits.pth"), "wb") as f:
+                f.write(b"vda-s")
+            with open(os.path.join(user_dir, "depth_anything_v2_vits.pth"), "wb") as f:
+                f.write(b"da-s")
+
+            # 模拟 bundled_dir 只读 -> 自动重定向到 user_dir
+            def fake_writable(path: str) -> bool:
+                return os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(bundled_dir))
+
+            with (
+                patch("bare3d.config.app_config.is_directory_writable", side_effect=fake_writable),
+                patch("bare3d.config.app_config.get_user_models_dir", return_value=user_dir),
+            ):
+                dlg = ModelDownloadDialog(bundled_dir, parent=host, search_dirs=[bundled_dir, user_dir])
+                try:
+                    self.assertEqual(dlg.models_dir, user_dir)
+                    self.assertTrue(dlg._redirected_from_readonly)
+                    # 默认应自动选中第一个未下载模型（index 1: video_depth_anything_vitb）
+                    self.assertEqual(DEPTH_MODEL_CATALOG[dlg.model_combo.currentIndex()]["filename"], "video_depth_anything_vitb.pth")
+                    self.assertEqual(dlg.download_btn.text(), "开始下载")
+                    # 切到随包内置项
+                    dlg.model_combo.setCurrentIndex(0)
+                    self.assertEqual(dlg.download_btn.text(), "下载到用户目录")
+                    # 切到已下载到用户目录的项
+                    da_s_idx = next(i for i, x in enumerate(DEPTH_MODEL_CATALOG) if x["filename"] == "depth_anything_v2_vits.pth")
+                    dlg.model_combo.setCurrentIndex(da_s_idx)
+                    self.assertEqual(dlg.download_btn.text(), "重新下载")
+                    # 切到 MiDaS 直链项，端点输入框应禁用
+                    midas_idx = next(i for i, x in enumerate(DEPTH_MODEL_CATALOG) if x["source_type"] == "direct_url")
+                    dlg.model_combo.setCurrentIndex(midas_idx)
+                    self.assertFalse(dlg.endpoint_edit.isEnabled())
+                finally:
+                    dlg.close()
+
+    def test_depth_view_model_and_stereo_hints(self) -> None:
+        import tempfile
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from bare3d.config import ConfigManager
+        from bare3d.ui.views.depth_view import DepthView
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            from pathlib import Path
+
+            cm = ConfigManager(Path(cfg_path))
+            cm.config.models_dir = tmpdir
+            with open(os.path.join(tmpdir, "video_depth_anything_vits.pth"), "wb") as f:
+                f.write(b"v")
+            with open(os.path.join(tmpdir, "dpt_swin2_large_384.pt"), "wb") as f:
+                f.write(b"m")
+
+            view = DepthView(cm)
+            try:
+                # 本地 models 目录可能同时作为随包搜索路径提供更多模型，显式选中测试创建的 VDA-Small
+                vda_small_idx = view._model_names.index("video_depth_anything_vits")
+                view.model_combo.setCurrentIndex(vda_small_idx)
+                self.assertIn("推荐主力", view.model_desc_label.text())
+                # 切换到 MiDaS 模型时说明动态更新
+                midas_idx = view._model_names.index("dpt_swin2_large_384")
+                view.model_combo.setCurrentIndex(midas_idx)
+                self.assertIn("MiDaS", view.model_desc_label.text())
+                # 立体合成引擎说明随选项动态更新
+                view.stereo_engine_combo.setCurrentIndex(0)
+                self.assertIn("无需额外模型", view.stereo_engine_desc_label.text())
+                view.stereo_engine_combo.setCurrentIndex(1)
+                self.assertIn("iw3 MLBW", view.stereo_engine_desc_label.text())
+                view.stereo_engine_combo.setCurrentIndex(2)
+                self.assertIn("CPU", view.stereo_engine_desc_label.text())
+            finally:
+                view.close()
+
+    def test_preview_dialog_async_close_and_fluentkit(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        import fluentkit
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from bare3d.core.ffmpeg_service import FFmpegService
+        from bare3d.ui.widgets.preview_dialog import StereoPreviewDialog
+
+        self.assertTrue(hasattr(fluentkit, "FluentWindow"))
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(1000, 700)
+
+        fake_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        fake_est = MagicMock()
+        fake_est.device = None
+        fake_est.load_model.return_value = True
+        fake_est.infer_frame.return_value = np.ones((32, 32), dtype=np.float32)
+
+        fake_stereo = MagicMock()
+        fake_stereo.synthesize.side_effect = lambda fr, dp: (fr, fr)
+
+        with (
+            patch.object(FFmpegService, "extract_single_frame", return_value=fake_frame),
+            patch("bare3d.ui.widgets.preview_dialog.DepthEstimator", return_value=fake_est),
+            patch("bare3d.ui.widgets.preview_dialog.StereoViewGenerator", return_value=fake_stereo),
+        ):
+            dlg = StereoPreviewDialog(
+                preview_kwargs={
+                    "ffmpeg_path": "ffmpeg",
+                    "input_video": "dummy.mp4",
+                    "models_dir": ".",
+                    "model_type": "video_depth_anything_vits",
+                    "depth_accel": "cpu",
+                    "stereo_accel": "cpu",
+                    "stereo_engine": "gpu_grid",
+                    "shift_strength": 0.035,
+                    "convergence": 0.5,
+                    "edge_dilation": 2,
+                    "occlusion_heal": True,
+                },
+                duration_sec=10.0,
+                parent=host,
+            )
+            loop = QEventLoop()
+            dlg.finished.connect(loop.quit)
+            QTimer.singleShot(80, lambda: dlg.done(0))
+            QTimer.singleShot(4000, loop.quit)
+            loop.exec()
+            app.processEvents()
+            self.assertTrue(dlg._cleaned_up)
+            self.assertTrue(dlg._final_done_sent)
+
+    def test_file_dialog_parent_avoids_native_child_promotion(self) -> None:
+        from pathlib import Path
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from bare3d.config import ConfigManager
+        from bare3d.ui.dialog_utils import native_dialog_parent
+        from bare3d.ui.views.parallax_view import ParallaxView
+
+        _app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        view = ParallaxView(ConfigManager(Path(os.devnull)), host)
+        captured = {}
+
+        def fake_open(parent, *args, **kwargs):
+            captured["parent"] = parent
+            return [], ""
+
+        try:
+            self.assertIs(native_dialog_parent(view), None if sys.platform == "win32" else view.window())
+            with patch(
+                "bare3d.ui.views.parallax_view.QFileDialog.getOpenFileNames", side_effect=fake_open
+            ):
+                view._select_files()
+            if sys.platform == "win32":
+                self.assertIsNone(captured["parent"])
+            else:
+                self.assertIs(captured["parent"], view.window())
+        finally:
+            view.close()
+
+    def test_preview_dialog_closes_immediately_while_worker_running(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from bare3d.core.ffmpeg_service import FFmpegService
+        from bare3d.ui.widgets.preview_dialog import StereoPreviewDialog
+
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(1000, 700)
+        cancel_seen = []
+
+        def slow_extract(svc, input_video, timestamp_sec=0.0, is_cancelled=None, timeout=15.0):
+            for _ in range(200):
+                if is_cancelled and is_cancelled():
+                    cancel_seen.append(True)
+                    return None
+                time.sleep(0.02)
+            return None
+
+        with patch.object(FFmpegService, "extract_single_frame", new=slow_extract):
+            dlg = StereoPreviewDialog(
+                preview_kwargs={
+                    "ffmpeg_path": "ffmpeg",
+                    "input_video": "dummy.mp4",
+                    "models_dir": ".",
+                    "model_type": "video_depth_anything_vits",
+                    "depth_accel": "cpu",
+                    "stereo_accel": "cpu",
+                    "stereo_engine": "gpu_grid",
+                    "shift_strength": 0.035,
+                    "convergence": 0.5,
+                    "edge_dilation": 2,
+                    "occlusion_heal": True,
+                },
+                duration_sec=10.0,
+                parent=host,
+            )
+            QTimer.singleShot(80, lambda: dlg.done(0))
+            t0 = time.monotonic()
+            r = dlg.exec()
+            elapsed = time.monotonic() - t0
+            self.assertEqual(r, 0)
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(dlg._cleaned_up)
+            self.assertTrue(dlg._final_done_sent)
+
+            deadline = time.monotonic() + 2.0
+            while not cancel_seen and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertTrue(cancel_seen)
 
 
 if __name__ == "__main__":

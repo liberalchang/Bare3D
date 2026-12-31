@@ -7,7 +7,7 @@ from typing import Optional
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
@@ -27,6 +27,7 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
+from bare3d.ui.dialog_utils import native_dialog_parent
 from bare3d.config import ConfigManager
 from bare3d.core import VideoMergeWorker
 
@@ -163,20 +164,20 @@ class MergeView(ScrollArea):
             self.output_edit.setText(default_out)
 
     def _select_left(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择左眼视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
+        path, _ = QFileDialog.getOpenFileName(native_dialog_parent(self), "选择左眼视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
         if path:
             self.left_edit.setText(path)
             if not self.output_edit.text().strip():
                 self.output_edit.setText(os.path.join(os.path.dirname(path), "3D_output.mp4"))
 
     def _select_right(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择右眼视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
+        path, _ = QFileDialog.getOpenFileName(native_dialog_parent(self), "选择右眼视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
         if path:
             self.right_edit.setText(path)
 
     def _select_output(self) -> None:
         default_path = self.output_edit.text().strip() or "3D_output.mp4"
-        path, _ = QFileDialog.getSaveFileName(self, "设置输出视频", default_path, "MP4 视频 (*.mp4)")
+        path, _ = QFileDialog.getSaveFileName(native_dialog_parent(self), "设置输出视频", default_path, "MP4 视频 (*.mp4)")
         if path:
             if not path.lower().endswith(".mp4"):
                 path += ".mp4"

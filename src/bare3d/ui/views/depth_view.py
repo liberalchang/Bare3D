@@ -8,7 +8,7 @@ from typing import Dict, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
@@ -31,7 +31,7 @@ from qfluentwidgets import (
     TransparentPushButton,
 )
 
-from bare3d.config import ConfigManager
+from bare3d.config import ConfigManager, get_model_search_dirs, resolve_writable_models_dir
 from bare3d.core import (
     STEREO_ENGINE_GPU_GRID,
     STEREO_ENGINE_NEURAL_MLBW,
@@ -39,11 +39,13 @@ from bare3d.core import (
     DepthPipelineConfig,
     DepthPipelineWorker,
     FFmpegService,
+    describe_model,
     detect_model_family,
     scan_local_models,
     scan_stereo_models,
 )
 from bare3d.core.depth_worker import NO_MODEL_PLACEHOLDER
+from bare3d.ui.dialog_utils import native_dialog_parent
 from bare3d.ui.widgets import StereoPreviewDialog
 
 DEVICE_PRESETS = [
@@ -75,8 +77,8 @@ QUALITY_PRESETS = [
     },
     {
         "id": "high_quality",
-        "label": "高质量 · 时序深度 + 神经立体合成",
-        "desc": "画质优先：优先加载 models/stereo/ 神经立体模型（如 mlbw_l2.pt），未放置时自动启用强时序稳定 + GPU 高质量修复。",
+        "label": "高质量 · 强时序稳定 + 边缘与遮挡修复",
+        "desc": "画质优先：启用更强时序平滑与前景边缘修复；若已下载 iw3 MLBW 立体模型（models/stereo/）则优先神经立体合成，否则自动使用 PyTorch GPU 高质量重映射。",
         "stereo_engine": STEREO_ENGINE_NEURAL_MLBW,
         "ema_normalize": True,
         "temporal_smooth": 0.45,
@@ -87,9 +89,15 @@ QUALITY_PRESETS = [
 
 STEREO_ENGINE_OPTIONS = [
     ("PyTorch GPU 高质量重映射（推荐）", STEREO_ENGINE_GPU_GRID),
-    ("神经立体合成（models/stereo）", STEREO_ENGINE_NEURAL_MLBW),
+    ("神经立体合成（iw3 MLBW · models/stereo）", STEREO_ENGINE_NEURAL_MLBW),
     ("OpenCV CPU 兼容重映射", STEREO_ENGINE_OPENCV_CPU),
 ]
+
+STEREO_ENGINE_DESCRIPTIONS = {
+    STEREO_ENGINE_GPU_GRID: "根据深度图做 GPU 几何像素偏移（含会聚面、边缘膨胀与遮挡柔化），无需额外模型，速度快、显存低，日常主力推荐。",
+    STEREO_ENGINE_NEURAL_MLBW: "神经立体合成：在「下载模型」中选择 iw3 MLBW 权重（约 1 MB，自动保存至 models/stereo/）即可启用；也可手动放置兼容 TorchScript 模型，未放置时自动回退 GPU 高质量重映射。",
+    STEREO_ENGINE_OPENCV_CPU: "纯 CPU 双边滤波 + remap 兼容兜底，适合无 GPU 或排查兼容性问题时使用，处理速度较慢。",
+}
 
 SBS_MODE_OPTIONS = [
     ("Full-SBS 全宽并排（清晰度最高）", "full"),
@@ -210,9 +218,12 @@ class DepthView(ScrollArea):
 
         # 深度模型
         grid.addWidget(BodyLabel("深度估计模型:", input_card), 4, 0)
+        model_col = QVBoxLayout()
+        model_col.setSpacing(4)
         model_row = QHBoxLayout()
         self.model_combo = ComboBox(input_card)
         self.model_combo.setMinimumWidth(280)
+        self.model_combo.currentIndexChanged.connect(self._update_model_desc)
         self.download_model_btn = PushButton(FluentIcon.DOWNLOAD, "下载模型", input_card)
         self.refresh_model_btn = PushButton(FluentIcon.SYNC, "刷新模型", input_card)
         self.open_models_btn = PushButton(FluentIcon.FOLDER, "打开模型目录", input_card)
@@ -224,7 +235,11 @@ class DepthView(ScrollArea):
         model_row.addWidget(self.refresh_model_btn)
         model_row.addWidget(self.open_models_btn)
         model_row.addStretch()
-        grid.addLayout(model_row, 4, 1)
+        self.model_desc_label = CaptionLabel("", input_card)
+        self.model_desc_label.setWordWrap(True)
+        model_col.addLayout(model_row)
+        model_col.addWidget(self.model_desc_label)
+        grid.addLayout(model_col, 4, 1)
 
         input_layout.addLayout(grid)
         root.addWidget(input_card)
@@ -322,20 +337,27 @@ class DepthView(ScrollArea):
 
         # 立体合成引擎
         adv_grid.addWidget(BodyLabel("立体合成引擎:", self.adv_panel), 0, 0)
+        engine_col = QVBoxLayout()
+        engine_col.setSpacing(4)
         engine_row = QHBoxLayout()
         self.stereo_engine_combo = ComboBox(self.adv_panel)
         self.stereo_engine_combo.setMinimumWidth(280)
         for label, _ in STEREO_ENGINE_OPTIONS:
             self.stereo_engine_combo.addItem(label)
+        self.stereo_engine_combo.currentIndexChanged.connect(self._update_stereo_engine_desc)
         self.open_stereo_dir_btn = PushButton(FluentIcon.FOLDER, "立体模型目录", self.adv_panel)
         self.open_stereo_dir_btn.clicked.connect(self._open_stereo_models_dir)
         self.stereo_model_hint = CaptionLabel("", self.adv_panel)
+        self.stereo_model_hint.setWordWrap(True)
         engine_row.addWidget(self.stereo_engine_combo)
         engine_row.addWidget(self.open_stereo_dir_btn)
         engine_row.addSpacing(8)
-        engine_row.addWidget(self.stereo_model_hint)
-        engine_row.addStretch()
-        adv_grid.addLayout(engine_row, 0, 1)
+        engine_row.addWidget(self.stereo_model_hint, 1)
+        self.stereo_engine_desc_label = CaptionLabel("", self.adv_panel)
+        self.stereo_engine_desc_label.setWordWrap(True)
+        engine_col.addLayout(engine_row)
+        engine_col.addWidget(self.stereo_engine_desc_label)
+        adv_grid.addLayout(engine_col, 0, 1)
 
         # EMA 防闪烁归一化 + 遮挡拉伸柔化
         adv_grid.addWidget(BodyLabel("防闪烁与遮挡修复:", self.adv_panel), 1, 0)
@@ -436,6 +458,7 @@ class DepthView(ScrollArea):
         root.addStretch()
 
         self._on_device_changed(0)
+        self._update_stereo_engine_desc()
 
     def _load_saved_preferences(self) -> None:
         cfg = self.config_manager.config
@@ -497,6 +520,7 @@ class DepthView(ScrollArea):
             self.dilation_spin.setValue(int(preset["edge_dilation"]))
             self.occlusion_switch.setChecked(bool(preset["occlusion_heal"]))
             self._update_temporal_label()
+            self._update_stereo_engine_desc()
         finally:
             self._applying_preset = False
 
@@ -537,26 +561,49 @@ class DepthView(ScrollArea):
     def _update_temporal_label(self) -> None:
         self.temporal_value_label.setText(f"{self.temporal_slider.value() / 100.0:.2f}")
 
+    def _update_model_desc(self) -> None:
+        self.model_desc_label.setText(describe_model(self._selected_model_name()))
+
+    def _update_stereo_engine_desc(self) -> None:
+        engine = self._current_stereo_engine()
+        self.stereo_engine_desc_label.setText(STEREO_ENGINE_DESCRIPTIONS.get(engine, ""))
+
+    def _model_search_dirs(self) -> list[str]:
+        return get_model_search_dirs(self.config_manager.config.models_dir)
+
+    def _writable_models_dir(self) -> str:
+        return resolve_writable_models_dir(self.config_manager.config.models_dir)
+
     def refresh_models(self) -> None:
-        models_dir = self.config_manager.config.models_dir
-        models = scan_local_models(models_dir)
-        stereo_models = scan_stereo_models(models_dir)
+        prev_model = self._selected_model_name()
+        search_dirs = self._model_search_dirs()
+        primary_dir = search_dirs[0] if search_dirs else self.config_manager.config.models_dir
+        extra_dirs = search_dirs[1:]
+        models = scan_local_models(primary_dir, extra_dirs=extra_dirs)
+        stereo_models = scan_stereo_models(primary_dir, extra_dirs=extra_dirs)
         self._model_names = list(models)
+        self.model_combo.blockSignals(True)
         self.model_combo.clear()
         if models:
             for m in models:
                 fam = detect_model_family(m)
                 badge = FAMILY_BADGE.get(fam, "模型")
                 self.model_combo.addItem(f"[{badge}] {m}")
-            self.log_emitted.emit(f"[深度图版] 在 {models_dir} 发现 {len(models)} 个深度模型: {', '.join(models)}")
+            target_idx = models.index(prev_model) if prev_model in models else 0
+            self.model_combo.setCurrentIndex(target_idx)
+            self.log_emitted.emit(
+                f"[深度图版] 在 {', '.join(search_dirs)} 发现 {len(models)} 个深度模型: {', '.join(models)}"
+            )
         else:
             self.model_combo.addItem(NO_MODEL_PLACEHOLDER)
+        self.model_combo.blockSignals(False)
+        self._update_model_desc()
 
         if stereo_models:
             names = ", ".join(os.path.basename(p) for p in stereo_models)
             self.stereo_model_hint.setText(f"已检测到神经立体模型: {names}")
         else:
-            self.stereo_model_hint.setText("未放置 models/stereo/*.pt 时自动使用 GPU 高质量重映射")
+            self.stereo_model_hint.setText("未检测到 iw3 MLBW / models/stereo 模型，可在「下载模型」中下载；未放置时自动使用 GPU 高质量重映射")
 
     def _selected_model_name(self) -> str:
         idx = self.model_combo.currentIndex()
@@ -565,12 +612,12 @@ class DepthView(ScrollArea):
         return ""
 
     def _open_models_dir(self) -> None:
-        models_dir = self.config_manager.config.models_dir
+        models_dir = self._writable_models_dir()
         os.makedirs(models_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(models_dir))
 
     def _select_output_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录")
+        folder = QFileDialog.getExistingDirectory(native_dialog_parent(self), "选择输出目录")
         if folder:
             self.output_dir_edit.setText(folder)
 
@@ -581,7 +628,7 @@ class DepthView(ScrollArea):
 
     def _select_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择输入视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
+            native_dialog_parent(self), "选择输入视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
         )
         if not path:
             return
@@ -607,27 +654,36 @@ class DepthView(ScrollArea):
         from bare3d.ui.widgets.model_download_dialog import ModelDownloadDialog
 
         models_dir = self.config_manager.config.models_dir
-        os.makedirs(models_dir, exist_ok=True)
-        dlg = ModelDownloadDialog(models_dir, self.window())
+        search_dirs = self._model_search_dirs()
+        dlg = ModelDownloadDialog(models_dir, self.window(), search_dirs=search_dirs)
         dlg.exec()
         if dlg.downloaded_any:
             self.refresh_models()
-            self.log_emitted.emit(f"[深度图版] 已下载新深度模型至 {models_dir}")
+            self.log_emitted.emit(f"[深度图版] 已下载新深度模型至 {dlg.models_dir}")
 
     def _open_stereo_models_dir(self) -> None:
-        stereo_dir = os.path.join(self.config_manager.config.models_dir, "stereo")
+        stereo_dir = os.path.join(self._writable_models_dir(), "stereo")
         os.makedirs(stereo_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(stereo_dir))
 
     def _ensure_ai_runtime_ready(self) -> bool:
-        from bare3d.core.ai_env_manager import check_ai_runtime_status
+        from bare3d.core.ai_env_manager import (
+            check_ai_runtime_status,
+            get_cached_ai_runtime_status,
+            invalidate_ai_runtime_cache,
+        )
         from bare3d.ui.widgets.ai_env_dialog import AIRuntimeSetupDialog
 
+        status = get_cached_ai_runtime_status()
+        if status is not None:
+            return True
         status = check_ai_runtime_status()
         if status.is_ready:
             return True
         dlg = AIRuntimeSetupDialog(status, self.window())
         dlg.exec()
+        if dlg.install_succeeded:
+            invalidate_ai_runtime_cache()
         if dlg.install_succeeded and dlg.requires_restart:
             InfoBar.warning(
                 "需要重启生效",
@@ -663,11 +719,15 @@ class DepthView(ScrollArea):
             return
 
         self._save_preferences()
+        search_dirs = self._model_search_dirs()
+        primary_dir = search_dirs[0] if search_dirs else cfg.models_dir
+        extra_dirs = search_dirs[1:]
         dlg = StereoPreviewDialog(
             preview_kwargs={
                 "ffmpeg_path": cfg.ffmpeg_path,
                 "input_video": input_video,
-                "models_dir": cfg.models_dir,
+                "models_dir": primary_dir,
+                "extra_models_dirs": extra_dirs,
                 "model_type": model_type,
                 "depth_accel": cfg.depth_hw_accel,
                 "stereo_accel": cfg.stereo_hw_accel,
@@ -720,11 +780,15 @@ class DepthView(ScrollArea):
         preset_idx = self.preset_combo.currentIndex()
         preset_id = QUALITY_PRESETS[preset_idx]["id"] if 0 <= preset_idx < len(QUALITY_PRESETS) else "balanced"
 
+        search_dirs = self._model_search_dirs()
+        primary_dir = search_dirs[0] if search_dirs else cfg.models_dir
+        extra_dirs = tuple(search_dirs[1:])
         pipeline_cfg = DepthPipelineConfig(
             ffmpeg_path=cfg.ffmpeg_path,
             input_video=input_video,
             fps=self.fps_spin.value(),
-            models_dir=cfg.models_dir,
+            models_dir=primary_dir,
+            extra_models_dirs=extra_dirs,
             model_type=model_type,
             shift_strength=self._current_shift_strength(),
             ffmpeg_accel=cfg.ffmpeg_hw_accel,

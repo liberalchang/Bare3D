@@ -61,7 +61,7 @@ BUNDLED_APP_PACKAGES: Tuple[str, ...] = (
     "numpy",
     "cv2",
     "PySide6",
-    "qfluentwidgets",
+    "fluentkit",
     "shiboken6",
     "bare3d",
 )
@@ -917,6 +917,20 @@ def find_installer_command() -> Tuple[str, List[str]]:
     return tool_kind, base_cmd
 
 
+_VERIFIED_READY_STATUS: Optional[AIRuntimeStatus] = None
+
+
+def get_cached_ai_runtime_status() -> Optional[AIRuntimeStatus]:
+    """返回本次会话最近一次校验为健康的状态缓存（用于避免重复阻塞导入 torch）。"""
+    return _VERIFIED_READY_STATUS
+
+
+def invalidate_ai_runtime_cache() -> None:
+    """环境变更（如安装/修复 AI 运行时）后清除健康缓存。"""
+    global _VERIFIED_READY_STATUS
+    _VERIFIED_READY_STATUS = None
+
+
 def check_ai_runtime_status(
     probe_installer: bool = True,
     verify_record: Optional[bool] = None,
@@ -931,6 +945,8 @@ def check_ai_runtime_status(
     rec_tag = recommend_cuda_tag(driver_ver)
 
     def _finalize(st: AIRuntimeStatus) -> AIRuntimeStatus:
+        global _VERIFIED_READY_STATUS
+        _VERIFIED_READY_STATUS = st if st.is_ready else None
         if probe_installer and not st.is_ready and st.error_kind in (
             ERROR_MISSING_DEPS,
             ERROR_CORRUPTED_TORCH,

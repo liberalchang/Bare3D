@@ -113,7 +113,7 @@ NUITKA_INCLUDE_MODULES = [
 ]
 
 # full 离线版需从当前 site-packages 复制到 ai_deps/ 的顶层包（按需存在即拷贝）
-# 不包含已由 Nuitka 内置编译的 numpy / cv2 / PySide6 / qfluentwidgets / PIL
+# 不包含已由 Nuitka 内置编译的 numpy / cv2 / PySide6 / fluentkit / framelesskit / PIL
 FULL_MODE_SITE_PACKAGES = [
     "torch",
     "torchgen",
@@ -261,9 +261,11 @@ def build_nuitka_command(python_exe: str, out_dir: Path) -> List[str]:
         "--windows-console-mode=disable",
         "--enable-plugin=pyside6",
         "--include-package=bare3d",
-        "--include-package=qfluentwidgets",
+        "--include-package=fluentkit",
+        "--include-package=framelesskit",
         "--include-package-data=bare3d",
-        "--include-package-data=qfluentwidgets",
+        "--include-package-data=fluentkit",
+        "--include-package-data=framelesskit",
         f"--output-dir={out_dir}",
         "--output-filename=Bare3D.exe",
         "--assume-yes-for-downloads",
@@ -357,7 +359,8 @@ def assemble_runtime_assets(
     stereo_dir.mkdir(parents=True, exist_ok=True)
     readme_stereo = stereo_dir / "README.txt"
     readme_stereo.write_text(
-        "将开源神经立体合成 TorchScript 模型（如 mlbw_l2.pt）放置在此目录即可在深度图版自动启用。\n",
+        "将开源神经立体合成模型（如 iw3_mlbw_l2_d1_20250627.pth）放置在此目录即可在深度图版自动启用。\n"
+        "也可在程序内「下载模型」弹窗中选择「立体合成」条目一键下载（约 1 MB）。\n",
         encoding="utf-8",
     )
 

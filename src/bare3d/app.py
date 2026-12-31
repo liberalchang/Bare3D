@@ -42,7 +42,7 @@ attach_external_ai_site_packages()
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
-from qfluentwidgets import Theme, setTheme, setThemeColor
+from fluentkit import Theme, setTheme, setThemeColor
 
 from bare3d.config import ConfigManager
 from bare3d.resources import apply_windows_taskbar_icon, get_app_icon

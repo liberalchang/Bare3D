@@ -2,7 +2,7 @@
 
 统一整合**视差版（时间偏移批量转换）**与**深度图版（AI 深度估计 + 立体视图合成）**的 Windows 桌面裸眼 3D 视频制作工具。
 
-界面基于 [`PySide6-Fluent-Widgets-Liber`](https://github.com/liberalchang/PyQt-Fluent-Widgets) 构建，采用原生 Fluent Design 卡片式布局与多线程异步流水线架构。
+界面基于 [`PySide6-Fluent-Kit`](https://github.com/liberalchang/PySide6-Fluent-Kit) 构建，采用原生 Fluent Design 卡片式布局与多线程异步流水线架构。
 
 ## 核心功能
 
@@ -14,6 +14,7 @@
 - **深度图版 3D（AI 景深立体转换）**
   - **三线程异步零落盘流式管线**：解码 → AI 深度估计与时序稳定 → GPU/多核立体视差合成 → FFmpeg 编码直出，无需海量临时帧磁盘空间
   - 支持 **Video-Depth-Anything**、**Depth-Anything-V2** 与 **MiDaS** 系列模型，内置**模型下载弹窗**一键下载权重
+  - 支持 **iw3 MLBW 神经立体合成**（约 1 MB 官方权重，可在下载弹窗中一键下载至 `models/stereo/`），未放置时自动回退 GPU 高质量重映射
   - 支持**单帧立体预览弹窗**实时调节视差强度、汇聚平面、边缘膨胀与空洞修补
   - 硬件编码失败自动无缝回退 CPU（无需重载深度模型），取消任务自动清理未完成输出文件
 - **左右眼视频合并**：将任意左眼与右眼视频水平拼接为并排 3D 视频，支持自定义黑线分隔。
@@ -81,7 +82,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 # 1) 安装核心 UI 与基础依赖（视差版 3D、左右眼合并、视频裁切即可直接运行）
-pip install PySide6 PySide6-Fluent-Widgets-Liber numpy Pillow opencv-python
+pip install PySide6 PySide6-Fluent-Kit numpy Pillow opencv-python
 
 # 2) 如需使用深度图版 3D，按本机 NVIDIA 驱动安装对应 CUDA 版 PyTorch（勿混用 --extra-index-url 以防拉取 CPU 版）
 # 驱动 >= 560 推荐 cu126；无 NVIDIA 显卡可直接 pip install torch torchvision
@@ -134,10 +135,10 @@ pip install --no-deps timm
 2. 执行 `build_nuitka.py` 生成新版安装包，保留默认命名规则 `Bare3D-<版本号>-lite-setup.exe` / `Bare3D-<版本号>-full-setup.exe`（客户端在线更新会按当前安装模式自动匹配）。
 3. 推送代码并通过 GitHub CLI（或网页端 Releases）发布：
    ```powershell
-   gh release create v2.0.2 "release_installers\Bare3D-2.0.2-lite-setup.exe" `
+   gh release create v2.0.3 "release_installers\Bare3D-2.0.3-lite-setup.exe" `
      --repo liberalchang/Bare3D `
      --target main `
-     --title "Bare3D v2.0.2" `
+     --title "Bare3D v2.0.3" `
      --notes "发布说明..."
    ```
 
@@ -189,9 +190,10 @@ pip install --no-deps timm
 
 Bare3D 的实现离不开以下优秀开源项目与社区的贡献，在此致以诚挚感谢：
 
-- **[PySide6-Fluent-Widgets-Liber](https://github.com/liberalchang/PyQt-Fluent-Widgets)**：基于 PySide6 的现代化 Windows Fluent Design 组件库，为本项目提供全部原生桌面 UI 控件与主题系统。
+- **[PySide6-Fluent-Kit](https://github.com/liberalchang/PySide6-Fluent-Kit)**：基于 PySide6 的现代化 Windows Fluent Design 组件库，为本项目提供全部原生桌面 UI 控件与主题系统。
 - **[Video-Depth-Anything](https://github.com/DepthAnything/Video-Depth-Anything)**：字节跳动开源的超长视频时序一致深度估计模型（Small 权重采用 Apache-2.0 协议），大幅提升裸眼 3D 视频的帧间稳定性。
 - **[Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2)**：高精度单目深度估计基础模型（Small 权重采用 Apache-2.0 协议），提供细腻的前景与背景层次分离效果。
+- **[iw3 / nunif](https://github.com/nagadomi/nunif)**：提供了 MLBW 神经立体合成模型权重与网络结构（MIT 协议），`src/bare3d/core/mlbw_model.py` 移植了其最小推理实现。
 - **[MiDaS](https://github.com/isl-org/MiDaS)**：Intel ISL 开源的经典单目深度估计框架（MIT 协议），兼容多款 DPT / Swin2 / BEiT 权重。
 - **核心底层生态**：同时感谢 **FFmpeg**（音视频编解码与硬件加速管线）、**PyTorch / Torchvision**、**timm**、**OpenCV**、**PySide6**、**Nuitka**（Python 原生编译打包）以及 **Inno Setup 6**（Windows 安装向导与静默覆盖升级）等开源项目。
 

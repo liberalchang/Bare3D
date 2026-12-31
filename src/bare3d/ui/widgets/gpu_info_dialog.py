@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Dict
 
 from PySide6.QtWidgets import QStackedWidget
-from qfluentwidgets import MessageBoxBase, Pivot, PlainTextEdit, SubtitleLabel
+from fluentkit import MessageBoxBase, Pivot, PlainTextEdit, SubtitleLabel
 
 
 class GpuInfoDialog(MessageBoxBase):

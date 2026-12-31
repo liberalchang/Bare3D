@@ -8,7 +8,7 @@ from typing import List, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
@@ -33,6 +33,7 @@ from qfluentwidgets import (
 
 from bare3d.config import ConfigManager
 from bare3d.core import ParallaxConfig, ParallaxWorker
+from bare3d.ui.dialog_utils import native_dialog_parent
 from bare3d.ui.widgets import WatermarkPreviewDialog
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv", ".mov", ".wmv")
@@ -266,7 +267,7 @@ class ParallaxView(ScrollArea):
 
     def _select_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择视频文件", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
+            native_dialog_parent(self), "选择视频文件", "", "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv);;所有文件 (*)"
         )
         added = 0
         for p in paths:
@@ -278,7 +279,7 @@ class ParallaxView(ScrollArea):
             self.log_emitted.emit(f"[视差版] 已添加 {added} 个视频文件")
 
     def _select_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择包含视频的文件夹")
+        folder = QFileDialog.getExistingDirectory(native_dialog_parent(self), "选择包含视频的文件夹")
         if not folder:
             return
         added = 0
@@ -305,13 +306,13 @@ class ParallaxView(ScrollArea):
         self._refresh_file_list()
 
     def _select_output_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录")
+        folder = QFileDialog.getExistingDirectory(native_dialog_parent(self), "选择输出目录")
         if folder:
             self.output_dir_edit.setText(folder)
 
     def _select_custom_watermark(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择自定义水印图片", "", "图片文件 (*.png *.jpg *.jpeg *.webp)"
+            native_dialog_parent(self), "选择自定义水印图片", "", "图片文件 (*.png *.jpg *.jpeg *.webp)"
         )
         if path:
             self.custom_watermark_path = path

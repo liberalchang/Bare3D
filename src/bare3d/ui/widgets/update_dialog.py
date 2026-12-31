@@ -7,7 +7,7 @@ from typing import Optional
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QHBoxLayout
-from qfluentwidgets import (
+from fluentkit import (
     BodyLabel,
     CaptionLabel,
     FluentIcon,

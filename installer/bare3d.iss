@@ -1,12 +1,12 @@
 ; Bare3D Inno Setup 6 安装包脚本（支持 lite 单文件轻量版 与 full 离线分卷全量版）
 ; 通过 scripts/build_nuitka.py 自动传参调用：
-;   ISCC.exe /DBuildMode=lite /DAppVersion=2.0.2 /DSourceDir=... /DOutputDir=... installer\bare3d.iss
+;   ISCC.exe /DBuildMode=lite /DAppVersion=2.0.3 /DSourceDir=... /DOutputDir=... installer\bare3d.iss
 
 #ifndef BuildMode
   #define BuildMode "lite"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.2"
+  #define AppVersion "2.0.3"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build_dist\Bare3D-lite\run.dist"

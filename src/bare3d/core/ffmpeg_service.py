@@ -239,8 +239,17 @@ class FFmpegService:
                 log(f"探测视频信息出错: {exc}")
             return None
 
-    def extract_single_frame(self, input_video: str, timestamp_sec: float = 0.0):
-        """按指定时间戳快速抽取单帧 BGR 图像（供单帧 3D/深度图即时预览使用）。"""
+    def extract_single_frame(
+        self,
+        input_video: str,
+        timestamp_sec: float = 0.0,
+        is_cancelled: Optional[CancelCheck] = None,
+        timeout: float = 15.0,
+    ):
+        """按指定时间戳快速抽取单帧 BGR 图像（支持取消，供单帧 3D/深度图即时预览使用）。"""
+        import tempfile
+        import time
+
         import cv2
         import numpy as np
 
@@ -262,10 +271,37 @@ class FFmpegService:
             "png",
             "pipe:1",
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=15, **hidden_subprocess_kwargs())
-        if res.returncode != 0 or not res.stdout:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        try:
+            with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_file,
+                    stderr=err_file,
+                    **hidden_subprocess_kwargs(),
+                )
+                try:
+                    while proc.poll() is None:
+                        if is_cancelled and is_cancelled():
+                            terminate_process(proc)
+                            return None
+                        if time.monotonic() >= deadline:
+                            terminate_process(proc)
+                            raise TimeoutError(f"抽帧超时（{float(timeout):.0f} 秒）")
+                        time.sleep(0.05)
+                    if proc.returncode != 0:
+                        return None
+                    out_file.seek(0)
+                    raw = out_file.read()
+                finally:
+                    if proc.poll() is None:
+                        terminate_process(proc)
+        except OSError:
             return None
-        buf = np.frombuffer(res.stdout, dtype=np.uint8)
+        if not raw:
+            return None
+        buf = np.frombuffer(raw, dtype=np.uint8)
         return cv2.imdecode(buf, cv2.IMREAD_COLOR)
 
     def extract_frames(

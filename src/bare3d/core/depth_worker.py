@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import os
 import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -22,6 +23,30 @@ FAMILY_MIDAS = "midas"
 FAMILY_DEPTH_ANYTHING_V2 = "depth_anything_v2"
 FAMILY_VIDEO_DEPTH_ANYTHING = "video_depth_anything"
 FAMILY_TORCHSCRIPT = "torchscript"
+
+_VDA_WEIGHT_INIT_LOCK = threading.RLock()
+
+
+def _construct_vda_model(cls, cfg: dict, mod_name: str):
+    """构建 VDA 网络时跳过随机权重初始化：随后加载的完整 checkpoint 会覆盖全部参数。"""
+    dino_cls = None
+    orig_init = None
+    if mod_name.startswith("video_depth_anything"):
+        try:
+            import video_depth_anything.dinov2 as dino_mod
+
+            dino_cls = getattr(dino_mod, "DinoVisionTransformer", None)
+            orig_init = getattr(dino_cls, "init_weights", None) if dino_cls is not None else None
+        except Exception:
+            dino_cls = None
+    if dino_cls is None or orig_init is None:
+        return cls(**cfg)
+    with _VDA_WEIGHT_INIT_LOCK:
+        dino_cls.init_weights = lambda self: None
+        try:
+            return cls(**cfg)
+        finally:
+            dino_cls.init_weights = orig_init
 
 
 def detect_model_family(model_name: str) -> str:
@@ -49,17 +74,90 @@ def infer_da_encoder(model_name: str) -> str:
     return "vits"
 
 
-def scan_local_models(models_dir: str) -> List[str]:
-    """扫描本地模型目录中的 .pt / .pth 模型文件，按推荐顺序返回模型名称列表。"""
-    os.makedirs(models_dir, exist_ok=True)
-    found: List[str] = []
+MODEL_DESCRIPTIONS: dict[str, str] = {
+    "video_depth_anything_vits": "默认推荐主力：视频时序防闪烁，速度最快、显存占用低（约 2–4 GB），日常长视频首选。",
+    "video_depth_anything_vitb": "进阶视频时序模型：比 Small 层次更细腻、动态场景更稳，推荐 6–8 GB 显存。",
+    "video_depth_anything_vitl": "旗舰视频时序模型：远近层次与边缘一致性最强，耗时与显存较高，推荐 10 GB+ 显存。",
+    "depth_anything_v2_vits": "轻量高速单帧深度：体积最小、推理极快（低显存友好），适合短片预览；复杂镜头依赖 EMA 防闪烁。",
+    "depth_anything_v2_vitb": "均衡单帧深度：细节明显优于 Small，适合人物与风景特写，推荐 6 GB+ 显存。",
+    "depth_anything_v2_vitl": "高精度单帧深度：静态画面与复杂纹理锐利度极高，推荐 8–12 GB 显存。",
+    "dpt_swin2_base_384": "MiDaS 均衡模型：通用场景兼容性好，显存与速度适中，适合对比调试。",
+    "dpt_swin2_large_384": "MiDaS 经典主力：远近过渡自然、立体感强，显存需求约 6–8 GB。",
+    "dpt_beit_large_512": "MiDaS 最高分辨率模型（512×512）：细节精细但推理较慢、显存占用高（推荐 10 GB+）。",
+}
 
-    for name in sorted(os.listdir(models_dir)):
-        full = os.path.join(models_dir, name)
-        if os.path.isfile(full) and name.lower().endswith((".pt", ".pth")):
-            stem = os.path.splitext(name)[0]
-            if stem not in found:
-                found.append(stem)
+
+def describe_model(model_name: str) -> str:
+    """返回深度估计模型的简明推荐说明（优先精确匹配，其次按家族与规格兜底）。"""
+    clean = (model_name or "").strip()
+    if not clean:
+        return "请先下载或将深度估计模型权重（.pt / .pth）放入模型目录。"
+    key = os.path.splitext(clean)[0].lower()
+    if key in MODEL_DESCRIPTIONS:
+        return MODEL_DESCRIPTIONS[key]
+
+    fam = detect_model_family(key)
+    enc = infer_da_encoder(key)
+    size_note = {
+        "vits": "轻量高速、低显存友好",
+        "vitb": "均衡画质与速度（推荐 6–8 GB 显存）",
+        "vitl": "高精度大模型（推荐 8–12 GB 显存）",
+        "vitg": "超大规模模型（需高显存 GPU）",
+    }.get(enc, "")
+    if fam == FAMILY_VIDEO_DEPTH_ANYTHING:
+        return f"视频时序深度模型（VDA/oVDA）：原生跨帧一致性强、防闪烁表现好 · {size_note}。"
+    if fam == FAMILY_DEPTH_ANYTHING_V2:
+        return f"单帧高精度深度模型（DA-V2）：锐利度高，建议配合 EMA 防闪烁使用 · {size_note}。"
+    if fam == FAMILY_MIDAS:
+        return "MiDaS 通用单帧深度模型：立体过渡自然，建议配合 EMA 防闪烁与时序平滑使用。"
+    return "自定义 TorchScript / PyTorch 深度模型：请确保输入输出格式与推理管线兼容。"
+
+
+def _collect_search_dirs(models_dir: str, extra_dirs: Optional[List[str]] = None) -> List[str]:
+    dirs: List[str] = []
+    seen: set[str] = set()
+    for raw in [models_dir, *(extra_dirs or [])]:
+        if not raw:
+            continue
+        norm = os.path.normcase(os.path.abspath(raw))
+        if norm not in seen:
+            seen.add(norm)
+            dirs.append(raw)
+    return dirs
+
+
+def resolve_model_file(
+    models_dir: str, model_type: str, extra_dirs: Optional[List[str]] = None
+) -> Optional[str]:
+    """在主目录与附加只读目录中按优先级解析模型权重文件。"""
+    stems = ["depth_anything_v2"] if model_type == "Depth-Anything-V2" else [model_type]
+    for directory in _collect_search_dirs(models_dir, extra_dirs):
+        if not os.path.isdir(directory):
+            continue
+        for stem in stems:
+            for ext in (".pt", ".pth"):
+                p = os.path.join(directory, f"{stem}{ext}")
+                if os.path.isfile(p):
+                    return p
+    return None
+
+
+def scan_local_models(models_dir: str, extra_dirs: Optional[List[str]] = None) -> List[str]:
+    """扫描主模型目录与附加目录中的 .pt / .pth 模型文件，去重后按推荐顺序返回。"""
+    found: List[str] = []
+    for directory in _collect_search_dirs(models_dir, extra_dirs):
+        if not os.path.isdir(directory):
+            continue
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in entries:
+            full = os.path.join(directory, name)
+            if os.path.isfile(full) and name.lower().endswith((".pt", ".pth")):
+                stem = os.path.splitext(name)[0]
+                if stem not in found:
+                    found.append(stem)
 
     # 排序优先级：VDA/oVDA（视频时序模型） > Depth Anything V2 > MiDaS Swin2 > 其余模型
     def _priority(stem: str) -> tuple[int, str]:
@@ -88,8 +186,15 @@ class DepthEstimator:
     - 通用 TorchScript / nn.Module 兜底
     """
 
-    def __init__(self, models_dir: str, model_type: str, hardware_accel: str = "cpu") -> None:
+    def __init__(
+        self,
+        models_dir: str,
+        model_type: str,
+        hardware_accel: str = "cpu",
+        extra_models_dirs: Optional[List[str]] = None,
+    ) -> None:
         self.models_dir = models_dir
+        self.extra_models_dirs = list(extra_models_dirs or [])
         self.model_type = model_type
         self.hardware_accel = hardware_accel.lower()
         self.family = detect_model_family(model_type)
@@ -100,17 +205,7 @@ class DepthEstimator:
         self._da_input_size: int = 518
 
     def _resolve_model_path(self) -> Optional[str]:
-        if self.model_type == "Depth-Anything-V2":
-            for ext in (".pt", ".pth"):
-                p = os.path.join(self.models_dir, f"depth_anything_v2{ext}")
-                if os.path.exists(p):
-                    return p
-            return None
-        for ext in (".pt", ".pth"):
-            p = os.path.join(self.models_dir, f"{self.model_type}{ext}")
-            if os.path.exists(p):
-                return p
-        return None
+        return resolve_model_file(self.models_dir, self.model_type, extra_dirs=self.extra_models_dirs)
 
     def _ensure_project_on_path(self) -> Path:
         project_root = Path(__file__).resolve().parents[3]
@@ -140,11 +235,13 @@ class DepthEstimator:
                     "vitl": {"encoder": "vitl", "features": 256, "out_channels": [256, 512, 1024, 1024]},
                 }
                 cfg = model_configs.get(encoder, model_configs["vits"])
-                model = cls(**cfg)
+                model = _construct_vda_model(cls, cfg, mod_name)
                 state = torch.load(model_path, map_location="cpu", weights_only=False)
                 if isinstance(state, dict) and "state_dict" in state:
                     state = state["state_dict"]
-                model.load_state_dict(state, strict=False)
+                missing, _ = model.load_state_dict(state, strict=False)
+                if missing and log:
+                    log(f"警告: {self.model_type} 权重缺少 {len(missing)} 个参数，可能影响推理效果")
                 self.model = model.to(device).eval()
                 self.backend_mode = "vda_stream"
                 if log:
@@ -310,7 +407,6 @@ class DepthEstimator:
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
         except Exception:
             pass
         if log:
