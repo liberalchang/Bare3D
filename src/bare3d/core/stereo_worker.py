@@ -12,8 +12,6 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
-from .mlbw_model import MLBW, MLBWNeuralAdapter
-
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[int], None]
 CancelCheck = Callable[[], bool]
@@ -139,6 +137,8 @@ class StereoViewGenerator:
     def _load_mlbw_checkpoint(
         self, checkpoint: dict, path: str, device, log: Optional[LogCallback]
     ):
+        from .mlbw_model import MLBW, MLBWNeuralAdapter
+
         kwargs = checkpoint.get("kwargs") or {}
         extra = kwargs.get("kwargs") or {}
         try:
